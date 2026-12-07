@@ -35,9 +35,11 @@ jobs:
           Copy-Item $loader.FullName $stage
           # A standalone, relocatable CPython (python-build-standalone) shipped inside the app.
           uv python install 3.11 --install-dir dist/pythons
-          $py = Get-ChildItem dist/pythons -Directory | Select-Object -First 1
+          $py = Get-ChildItem dist/pythons -Directory -Filter 'cpython-*' | Select-Object -First 1
           Copy-Item -Recurse $py.FullName "$stage/python"
-          uv pip install --python "$stage/python/python.exe" --break-system-packages -r windows/requirements-windows.txt
+          $python = (Resolve-Path "$stage/python/python.exe").Path
+          & $python --version
+          uv pip install --python $python --break-system-packages -r windows/requirements-windows.txt
           Get-ChildItem "$stage/python" -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
 
       - name: Test the engine on Windows
