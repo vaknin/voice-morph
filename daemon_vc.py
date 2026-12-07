@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import queue
 import sys
 import threading
@@ -58,6 +59,12 @@ import vm_audio  # noqa: E402
 
 GATE_DB = -50.0
 VIRTUAL_MIC_NAME = "CABLE Output" if sys.platform == "win32" else "Voice Morph Microphone"
+# The speaker's measured median pitch, so the first words after a restart are already
+# shifted right (measuring takes a few seconds of speech).
+SPEAKER_FILE = (
+    Path(os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    / "voicemorph" / "speaker.json"
+)
 
 _EMIT_LOCK = threading.Lock()
 
@@ -202,6 +209,10 @@ class VoiceMorphDaemon:
             from natural_vc import NaturalEngine
 
             engine = NaturalEngine()
+            try:
+                engine.seed_speaker_f0(float(json.loads(SPEAKER_FILE.read_text())["f0"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         except Exception as exc:
             self.status, self.error = "error", f"Could not load the voice engine: {exc}"
             self.emit_state()
@@ -288,6 +299,13 @@ class VoiceMorphDaemon:
         if self.process_thread is not None:
             self.process_thread.join(timeout=2.0)
             self.process_thread = None
+        f0 = self.engine.speaker_f0()
+        if f0 is not None:
+            try:
+                SPEAKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+                SPEAKER_FILE.write_text(json.dumps({"f0": round(f0, 1)}))
+            except OSError as exc:
+                log(f"save speaker pitch: {exc}")
 
     # -- audio ---------------------------------------------------------------------
 

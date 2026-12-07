@@ -43,6 +43,7 @@ jobs:
           Get-ChildItem "$stage/python" -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
 
       - name: Test the engine on Windows
+        timeout-minutes: 8
         run: dist/stage/python/python.exe windows/smoke_test.py dist/stage
 
       - name: Build the installer
@@ -52,6 +53,7 @@ jobs:
           Get-Item dist/VoiceMorph-Setup.exe
 
       - name: Install it silently and test the installed engine
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $p = Start-Process dist/VoiceMorph-Setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/TASKS=""', '/LOG=install.log' -Wait -PassThru
