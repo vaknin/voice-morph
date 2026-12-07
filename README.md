@@ -3,7 +3,7 @@
 A real-time voice changer with one ON/OFF button. It makes your voice sound like a teenage
 boy or girl by changing only its **pitch and formants**: your words, accent and intonation
 stay exactly yours. Works in Zoom, Meet, Discord, browsers and any other app that uses a
-microphone. Delay is about 0.1 s, and it runs on any ordinary CPU.
+microphone. Delay is about 0.15 s, and it runs on any ordinary CPU.
 
 - **Age** (12–16) and **Boy / Girl** pick the target voice; **Pitch** fine-tunes it.
 - **ON** creates a virtual microphone and makes it the default; **OFF** puts everything back.
@@ -33,15 +33,19 @@ microphone gets the new voice; the "Voice Morph Microphone" exists only while ON
 
 ## How it works
 
-`natural_vc.py` streams your microphone through [WORLD](https://github.com/mmorise/World)
-([pyworld](https://github.com/JeremyCCHsu/Python-Wrapper-for-World-Vocoder)) in 20 ms
-steps: it analyses pitch, spectral envelope and aperiodicity, scales the pitch contour
-(keeping its shape), stretches the envelope along frequency (the formants), and
-resynthesises. The target pitches come from real 12–16-year-old speakers in
+`natural_vc.py` streams your microphone in 20 ms blocks through
+[Rubber Band](https://breakfastquay.com/rubberband/) (R3 engine, real-time mode, via
+[pylibrb](https://github.com/pawel-glomski/pylibrb)), which shifts the pitch (keeping the
+shape of your intonation) and scales the formants. The shift is the target pitch over your
+own median pitch, measured live with WORLD's DIO tracker
+([pyworld](https://github.com/JeremyCCHsu/Python-Wrapper-for-World-Vocoder)). The target
+pitches come from real 12–16-year-old speakers in
 [Samrómur Children](https://huggingface.co/datasets/language-and-voice-lab/samromur_children)
 (CC BY 4.0). The app is Rust (tao/wry) around a small Python engine (`daemon_vc.py`).
 
 ## License
 
-MIT. Bundled fonts: Rubik and Geist Mono (SIL Open Font License). VB-Audio Virtual Cable
-is a separate product by VB-Audio Software, downloaded from their site by the installer.
+Voice Morph's own code is MIT. It uses the Rubber Band Library, which is GPL-2.0-or-later,
+so the Windows installer as a whole is distributed under the GPL (all source is in this
+repository). Bundled fonts: Rubik and Geist Mono (SIL Open Font License). VB-Audio Virtual
+Cable is a separate product by VB-Audio Software, downloaded from their site by the installer.
