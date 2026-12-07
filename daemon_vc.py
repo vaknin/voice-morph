@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""
+Voice Morph engine daemon: one switch.
+
+OFF (the default): no virtual microphone is in use, nothing records the microphone, and
+the default microphone is whatever the user chose.
+
+ON: makes the virtual microphone the default, records the real microphone, shifts the
+voice's pitch and formants (natural_vc.py: the words, accent and intonation stay yours) and
+plays the result into the virtual microphone (see vm_audio.py for Linux/PipeWire and
+Windows/VB-Audio Virtual Cable). Turning OFF (or quitting, or losing the parent app) puts
+everything back.
+
+Controlled over stdin/stdout newline-delimited JSON by the Rust `voicemorph` app.
+stdout carries JSON events only; logs go to stderr.
+
+Commands (stdin):
+  {"cmd": "get_state"}
+  {"cmd": "set_on", "on": true}
+  {"cmd": "set_voice", "voice": {"age": 14.0, "girl": 0.0, "pitch": 0.0}}
+  {"cmd": "quit"}
+
+Events (stdout):
+  {"type": "state", "on": bool, "status": "loading|off|starting|on|error",
+   "voice": {"age": float, "girl": float, "pitch": float}, "mic": str, "virtual_mic": str,
+   "all_apps": bool, "error": str}
+  {"type": "level", "in_db": float, "out_db": float, "load": float, "underruns": int,
+   "buffer_ms": int}
+  {"type": "error", "message": str}
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import queue
+import sys
+import threading
+import time
+import warnings
+from pathlib import Path
+from typing import Any
+
+# Keep stdout pure JSON for IPC; redirect any third-party prints to stderr.
+_ORIG_STDOUT = sys.stdout
+sys.stdout = sys.stderr
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+
+import vm_audio  # noqa: E402
+
+GATE_DB = -50.0
+VIRTUAL_MIC_NAME = "CABLE Output" if sys.platform == "win32" else "Voice Morph Microphone"
+
+_EMIT_LOCK = threading.Lock()
+
+
+def emit(event: dict[str, Any]) -> None:
+    line = json.dumps(event, separators=(",", ":"))
+    with _EMIT_LOCK:
+        try:
+            _ORIG_STDOUT.write(line + "\n")
+            _ORIG_STDOUT.flush()
+        except BrokenPipeError:
+            pass
+
+
+def log(msg: str) -> None:
+    sys.stderr.write(f"[daemon_vc] {msg}\n")
+    sys.stderr.flush()
+
+
+# The sliders. Age 12-16 and Boy-Girl pick a target pitch and formant scale between six real
+# teen voices: median pitch of one speaker each in Samromur Children (CC BY 4.0), formant
+# scale relative to an adult man. Interpolated along age, then between boy and girl (pitch
+# in log space). Pitch moves the target by semitones on top.
+TARGETS = {  # (gender, age): (median pitch Hz, formant scale)
+    ("boy", 12): (269.0, 1.15), ("boy", 14): (132.0, 1.10), ("boy", 16): (115.0, 1.05),
+    ("girl", 12): (239.0, 1.20), ("girl", 14): (246.0, 1.18), ("girl", 16): (254.0, 1.15),
+}
+DEFAULT_VOICE = {"age": 14.0, "girl": 0.0, "pitch": 0.0}
+VOICE_RANGES = {"age": (12.0, 16.0), "girl": (0.0, 1.0), "pitch": (-4.0, 4.0)}
+
+
+def clamp_voice(raw: Any) -> dict[str, float]:
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for key, (lo, hi) in VOICE_RANGES.items():
+        try:
+            out[key] = min(hi, max(lo, float(raw.get(key, DEFAULT_VOICE[key]))))
+        except (TypeError, ValueError):
+            out[key] = DEFAULT_VOICE[key]
+    return out
+
+
+def voice_target(voice: dict[str, float]) -> tuple[float, float]:
+    """(target median pitch in Hz, formant scale) for the slider values."""
+    def along_age(gender: str) -> tuple[float, float]:
+        age = voice["age"]
+        lo = 12 if age <= 14 else 14
+        t = (age - lo) / 2.0
+        (f_lo, s_lo), (f_hi, s_hi) = TARGETS[(gender, lo)], TARGETS[(gender, lo + 2)]
+        return math.log(f_lo) * (1 - t) + math.log(f_hi) * t, s_lo * (1 - t) + s_hi * t
+
+    (bf, bs), (gf, gs) = along_age("boy"), along_age("girl")
+    g = voice["girl"]
+    log_f0 = bf * (1 - g) + gf * g + voice["pitch"] / 12.0 * math.log(2.0)
+    return math.exp(log_f0), bs * (1 - g) + gs * g
+
+
+class NoiseGate:
+    """Silences the output between words (room hiss), with a hold so word ends survive."""
+
+    HOLD_S = 0.3
+    RAMP = 160  # 10 ms
+
+    def __init__(self, threshold_db: float) -> None:
+        self.threshold = 10.0 ** (threshold_db / 20.0)
+        self.hold = 0
+        self.gain = 0.0
+
+    def apply(self, x: np.ndarray) -> np.ndarray:
+        if len(x) == 0:
+            return x
+        if float(np.sqrt(np.mean(x * x))) >= self.threshold:
+            self.hold = int(self.HOLD_S * vm_audio.SR)
+        else:
+            self.hold = max(0, self.hold - len(x))
+        target = 1.0 if self.hold > 0 else 0.0
+        if target == self.gain:
+            return x if target else np.zeros_like(x)
+        n = min(len(x), self.RAMP)
+        g = np.full(len(x), target, dtype=np.float32)
+        g[:n] = np.linspace(self.gain, target, n, dtype=np.float32)
+        self.gain = target
+        return x * g
+
+
+def _db(x: np.ndarray) -> float:
+    rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+    return max(-96.0, 20.0 * math.log10(rms))
+
+
+class VoiceMorphDaemon:
+    def __init__(self) -> None:
+        self.voice = dict(DEFAULT_VOICE)
+        self.engine = None
+        self.engine_lock = threading.Lock()
+        self.cmd_lock = threading.Lock()
+
+        self.on = False
+        self.want_on = False
+        self.status = "loading"
+        self.error = ""
+        self.mic_desc = ""
+
+        self.session = None
+        self.process_thread: threading.Thread | None = None
+        self.session_stop = threading.Event()
+        self.stop_event = threading.Event()
+
+        vm_audio.raise_priority()
+        # A previous run may have been killed while ON: start from a clean OFF.
+        vm_audio.undo_system_changes()
+
+    # -- state ---------------------------------------------------------------
+
+    def emit_state(self) -> None:
+        emit({
+            "type": "state",
+            "on": self.on,
+            "status": self.status,
+            "voice": self.voice,
+            "mic": self.mic_desc,
+            "virtual_mic": VIRTUAL_MIC_NAME,
+            "all_apps": sys.platform != "win32",  # Linux moves apps that picked a mic by name
+            "error": self.error,
+        })
+
+    def _load_engine(self) -> None:
+        try:
+            from natural_vc import NaturalEngine
+
+            engine = NaturalEngine()
+        except Exception as exc:
+            self.status, self.error = "error", f"Could not load the voice engine: {exc}"
+            self.emit_state()
+            return
+        with self.cmd_lock:
+            self.engine = engine
+            self.status = "off"
+            self.set_voice(self.voice)
+            if self.want_on:
+                self._start()
+            self.emit_state()
+
+    # -- commands --------------------------------------------------------------
+
+    def set_voice(self, raw: Any) -> None:
+        self.voice = clamp_voice(raw)
+        if self.engine is not None:
+            with self.engine_lock:
+                self.engine.set_target(*voice_target(self.voice))
+        self.emit_state()
+
+    def set_on(self, on: bool) -> None:
+        self.want_on = on
+        if self.engine is None:  # still loading; _load_engine starts it
+            self.emit_state()
+            return
+        if on and not self.on:
+            self._start()
+        elif not on and self.on:
+            self._stop()
+        self.emit_state()
+
+    def _start(self) -> None:
+        self.status, self.error = "starting", ""
+        self.emit_state()
+        with self.engine_lock:
+            self.engine.reset()
+        blocks: queue.Queue = queue.Queue(maxsize=50)  # ~1 s of 20 ms blocks
+        try:
+            self.session = vm_audio.open_session(blocks)
+        except Exception as exc:
+            log(f"start failed: {exc}")
+            self.session = None
+            self.want_on = False
+            self.status, self.error = "error", f"Could not turn on: {exc}"
+            return
+        self.mic_desc = self.session.mic
+        self.session_stop.clear()
+        self.process_thread = threading.Thread(
+            target=self._process_loop, args=(blocks, self.session.output), daemon=True
+        )
+        self.process_thread.start()
+        self.on, self.status = True, "on"
+
+    def _stop(self) -> None:
+        self.session_stop.set()
+        if self.session is not None:
+            self.session.close()  # ends capture, which ends the processing loop
+            self.session = None
+        if self.process_thread is not None:
+            self.process_thread.join(timeout=2.0)
+            self.process_thread = None
+        self.on = False
+        if self.status != "error":
+            self.status = "off"
+
+    # -- audio ---------------------------------------------------------------------
+
+    def _process_loop(self, blocks: queue.Queue, output: vm_audio.JitterBuffer) -> None:
+        from scipy.signal import lfilter
+
+        gate = NoiseGate(GATE_DB)
+        # DC blocker (one-pole high-pass, ~13 Hz). Laptop microphones can carry a DC offset
+        # (this laptop's: -35 dBFS over a -63 dBFS noise floor) that would bias the pitch
+        # analysis and hold the noise gate open.
+        dc_b = np.array([1.0, -1.0])
+        dc_a = np.array([1.0, -0.995])
+        dc_zi = np.zeros(1)
+        block_ms = vm_audio.BLOCK * 1000.0 / vm_audio.SR
+        last_emit = 0.0
+        load = 0.0
+        while True:
+            samples = blocks.get()
+            if samples is None or self.session_stop.is_set():
+                if samples is None and not self.session_stop.is_set():
+                    log("microphone capture ended")
+                    emit({"type": "error", "message": "The microphone stopped; turn Voice Morph off and on."})
+                return
+            samples, dc_zi = lfilter(dc_b, dc_a, samples, zi=dc_zi)
+            samples = samples.astype(np.float32)
+            t0 = time.perf_counter()
+            with self.engine_lock:
+                out = self.engine.process_chunk(samples)
+            load = 0.8 * load + 0.2 * ((time.perf_counter() - t0) * 1000.0 / block_ms)
+            out = np.clip(gate.apply(out), -1.0, 1.0).astype(np.float32, copy=False)
+            output.push(out)
+            now = time.monotonic()
+            if now - last_emit >= 0.15:
+                last_emit = now
+                emit({
+                    "type": "level",
+                    "in_db": round(_db(samples), 1),
+                    "out_db": round(_db(out) if len(out) else -96.0, 1),
+                    "load": round(load, 2),
+                    "underruns": output.underruns,
+                    "buffer_ms": output.target_ms,
+                })
+
+    # -- main ----------------------------------------------------------------------
+
+    def _stdin_loop(self) -> None:
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            cmd = msg.get("cmd")
+            if cmd == "quit":
+                break
+            with self.cmd_lock:
+                try:
+                    if cmd == "get_state":
+                        self.emit_state()
+                    elif cmd == "set_on":
+                        self.set_on(bool(msg.get("on")))
+                    elif cmd == "set_voice":
+                        self.set_voice(msg.get("voice"))
+                except Exception as exc:
+                    log(f"{cmd} failed: {exc}")
+                    emit({"type": "error", "message": str(exc)})
+        self.stop_event.set()
+
+    def run(self) -> None:
+        self.emit_state()
+        threading.Thread(target=self._load_engine, daemon=True).start()
+        threading.Thread(target=self._stdin_loop, daemon=True).start()
+        try:
+            while not self.stop_event.wait(0.2):
+                pass
+        finally:
+            with self.cmd_lock:
+                if self.on:
+                    self._stop()
+                else:
+                    vm_audio.undo_system_changes()
+
+
+if __name__ == "__main__":
+    import signal
+
+    daemon = VoiceMorphDaemon()
+    signal.signal(signal.SIGTERM, lambda *_: daemon.stop_event.set())
+    signal.signal(signal.SIGINT, lambda *_: daemon.stop_event.set())
+    daemon.run()

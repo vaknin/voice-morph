@@ -1,0 +1,502 @@
+"""
+Voice Morph's audio around the engine, per platform.
+
+A Session is one ON period: it makes the virtual microphone the default, records the real
+microphone into `blocks` (160 ms float32 blocks, then None when capture ends) and plays
+what is pushed to `session.output` into the virtual microphone at a steady rate.
+`undo_system_changes()` puts back everything a session changed; it is safe to call at any
+time, including after a crash.
+
+Linux: PipeWire (pactl, parec, pw-cat). The virtual microphone is a virtual source that
+exists only while ON; it has no output side, so no app can play sound into it.
+
+Windows: PortAudio (WASAPI) through sounddevice. Windows cannot create a microphone without
+a driver, so the virtual microphone is VB-Audio Virtual Cable: we play into "CABLE Input"
+and apps record "CABLE Output". `winaudio` switches the default recording device.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+SR = 16000
+BLOCK = 320  # 20 ms, the engine's input step
+
+_STATE_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+PREV_SOURCE_FILE = _STATE_DIR / "voicemorph.prev-source"
+
+
+def log(msg: str) -> None:
+    sys.stderr.write(f"[vm_audio] {msg}\n")
+    sys.stderr.flush()
+
+
+def put_dropping_oldest(blocks: queue.Queue, item: Any) -> None:
+    """Never block a capture thread: if the engine fell ~1 s behind, drop the oldest block."""
+    while True:
+        try:
+            blocks.put_nowait(item)
+            return
+        except queue.Full:
+            try:
+                blocks.get_nowait()
+            except queue.Empty:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Jitter buffer
+# ---------------------------------------------------------------------------
+# The engine's output per block varies a little and its compute time varies with the
+# machine's load, so audio is queued and released at a steady
+# real-time rate. What matters for delay is the queue's *lowest* level: it only has to stay
+# above zero. Like a VoIP jitter buffer (WebRTC NetEQ), the buffer keeps a safety margin
+# for that lowest level, grows it after each underrun and shrinks it after clean stretches;
+# whenever the lowest level over a window sat above the margin, the surplus is cut out of
+# the next gated silence, so the delay settles at the minimum this machine allows.
+
+SAFETY_START = int(0.04 * SR)
+SAFETY_MIN = int(0.02 * SR)
+SAFETY_TOP = int(0.30 * SR)
+SAFETY_GROW = int(0.04 * SR)
+SAFETY_SHRINK = int(0.01 * SR)
+SHRINK_AFTER = 10 * SR       # samples played without an underrun
+PRIME_EXTRA = int(0.02 * SR)  # restart playback at margin + one block
+WINDOW = 3 * SR              # samples per lowest-level window
+TRIM_MIN = int(0.01 * SR)    # surplus worth cutting
+JITTER_MAX = int(1.0 * SR)   # hard cap: drop the oldest audio past this backlog
+
+
+class JitterBuffer:
+    def __init__(self) -> None:
+        self._ring = np.zeros(JITTER_MAX + SR, dtype=np.float32)
+        self._read = 0
+        self._count = 0
+        self._primed = False
+        self._safety = SAFETY_START
+        self._clean = 0
+        self._window = 0
+        self._window_min = JITTER_MAX
+        self._surplus = 0
+        self._fade = np.linspace(1.0, 0.0, 64, dtype=np.float32)
+        self._lock = threading.Lock()
+        self.underruns = 0
+
+    @property
+    def target_ms(self) -> int:
+        """The safety margin, in ms."""
+        return self._safety * 1000 // SR
+
+    def push(self, samples: np.ndarray) -> None:
+        size = len(self._ring)
+        with self._lock:
+            if self._surplus and not samples.any():
+                cut = min(self._surplus, len(samples))  # gated silence: drop it unheard
+                self._surplus -= cut
+                samples = samples[cut:]
+            n = len(samples)
+            overflow = self._count + n - JITTER_MAX
+            if overflow > 0:
+                self._read = (self._read + overflow) % size
+                self._count -= overflow
+            start = (self._read + self._count) % size
+            first = min(n, size - start)
+            self._ring[start:start + first] = samples[:first]
+            self._ring[: n - first] = samples[first:]
+            self._count += n
+
+    def pull(self, out: np.ndarray) -> None:
+        """Fill `out` with the next samples, or silence while (re)buffering."""
+        n = len(out)
+        size = len(self._ring)
+        with self._lock:
+            if not self._primed:
+                if self._count < self._safety + PRIME_EXTRA:
+                    out[:] = 0.0
+                    return
+                self._primed = True
+            take = min(n, self._count)
+            first = min(take, size - self._read)
+            out[:first] = self._ring[self._read:self._read + first]
+            out[first:take] = self._ring[: take - first]
+            self._read = (self._read + take) % size
+            self._count -= take
+            if take < n:
+                # Underrun: fade the tail instead of clicking, widen the margin, re-buffer.
+                tail = min(take, len(self._fade))
+                if tail:
+                    out[take - tail:take] *= self._fade[-tail:]
+                out[take:] = 0.0
+                self._primed = False
+                self._safety = min(SAFETY_TOP, self._safety + SAFETY_GROW)
+                self._clean = self._window = self._surplus = 0
+                self._window_min = JITTER_MAX
+                self.underruns += 1
+                return
+            self._window_min = min(self._window_min, self._count)
+            self._window += n
+            if self._window >= WINDOW:
+                excess = self._window_min - self._safety
+                self._surplus = excess if excess >= TRIM_MIN else 0
+                self._window = 0
+                self._window_min = JITTER_MAX
+            self._clean += n
+            if self._clean >= SHRINK_AFTER and self._safety > SAFETY_MIN:
+                self._safety = max(SAFETY_MIN, self._safety - SAFETY_SHRINK)
+                self._clean = 0
+
+
+# ---------------------------------------------------------------------------
+# Linux: PipeWire
+# ---------------------------------------------------------------------------
+
+VIRTUAL_SOURCE = "voicemorph_mic"
+VIRTUAL_SOURCE_DESC = "Voice Morph Microphone"
+WRITER_NODE = "voicemorph_writer"
+# Before 0.3 the virtual mic was a null sink plus a remapped source. The sink showed up as an
+# output device, so an app could play into the microphone (a page's own monitor gave
+# recordings an echo). undo_system_changes still removes those modules if an old run left them.
+LEGACY_SINK = "voicemorph_sink"
+
+
+def pactl(*args: str) -> str:
+    res = subprocess.run(["pactl", *args], capture_output=True, text=True, timeout=5, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"pactl {' '.join(args)}: {res.stderr.strip() or res.returncode}")
+    return res.stdout.strip()
+
+
+def _own_module_ids() -> list[str]:
+    ids = []
+    for line in pactl("list", "short", "modules").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and any(
+            arg in parts[2]
+            for arg in (f"sink_name={VIRTUAL_SOURCE}", f"sink_name={LEGACY_SINK}",
+                        f"source_name={VIRTUAL_SOURCE}")
+        ):
+            ids.append(parts[0])
+    return ids
+
+
+def _source_names() -> list[str]:
+    return [
+        line.split("\t")[1]
+        for line in pactl("list", "short", "sources").splitlines()
+        if line.count("\t") >= 1
+    ]
+
+
+def _source_description(name: str) -> str:
+    cur = None
+    for line in pactl("list", "sources").splitlines():
+        s = line.strip()
+        if s.startswith("Name: "):
+            cur = s[6:]
+        elif s.startswith("Description: ") and cur == name:
+            return s[13:]
+    return name
+
+
+def _pick_real_mic() -> str:
+    """The microphone to record: the current default unless it is ours or a monitor."""
+    default = pactl("get-default-source")
+    if default and default != VIRTUAL_SOURCE and not default.endswith(".monitor"):
+        return default
+    if PREV_SOURCE_FILE.exists():
+        prev = PREV_SOURCE_FILE.read_text().strip()
+        if prev in _source_names():
+            return prev
+    for name in _source_names():
+        if name != VIRTUAL_SOURCE and not name.endswith(".monitor"):
+            return name
+    raise RuntimeError("No microphone found.")
+
+
+def _create_virtual_mic() -> None:
+    if VIRTUAL_SOURCE not in _source_names():
+        pactl(
+            "load-module", "module-null-sink", "media.class=Audio/Source/Virtual",
+            f"sink_name={VIRTUAL_SOURCE}", f"rate={SR}", "channels=1", "channel_map=mono",
+            f'sink_properties="device.description=\\"{VIRTUAL_SOURCE_DESC}\\""',
+        )
+
+
+def _link_writer() -> None:
+    """Link pw-cat's output port to the virtual mic once both ports exist."""
+    import time
+
+    out, inp = f"{WRITER_NODE}:output_MONO", f"{VIRTUAL_SOURCE}:input_MONO"
+    deadline = time.monotonic() + 3.0
+    while True:
+        res = subprocess.run(["pw-link", out, inp], capture_output=True, text=True, timeout=5)
+        if res.returncode == 0 or "File exists" in res.stderr:
+            return
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"Could not connect to the virtual microphone: {res.stderr.strip()}")
+        time.sleep(0.05)
+
+
+def _remove_virtual_mic() -> None:
+    """Restore the user's default microphone, then unload our modules."""
+    try:
+        if pactl("get-default-source") == VIRTUAL_SOURCE and PREV_SOURCE_FILE.exists():
+            prev = PREV_SOURCE_FILE.read_text().strip()
+            if prev in _source_names():
+                pactl("set-default-source", prev)
+        PREV_SOURCE_FILE.unlink(missing_ok=True)
+        for mod in reversed(_own_module_ids()):
+            pactl("unload-module", mod)
+    except Exception as exc:
+        log(f"remove_virtual_mic: {exc}")
+
+
+def _redirect_recordings() -> dict[int, str]:
+    """Move every app already recording a real microphone onto the virtual mic, so the new
+    voice reaches apps that picked a mic by name too. Returns {stream: original source}."""
+    import json
+
+    names = {s["index"]: s["name"] for s in json.loads(pactl("-f", "json", "list", "sources"))}
+    moved = {}
+    for out in json.loads(pactl("-f", "json", "list", "source-outputs")):
+        src = names.get(out["source"], "")
+        if (not src or src == VIRTUAL_SOURCE or src.endswith(".monitor")
+                or out["properties"].get("application.name") == "VoiceMorph"):
+            continue
+        try:
+            pactl("move-source-output", str(out["index"]), VIRTUAL_SOURCE)
+            moved[out["index"]] = src
+        except RuntimeError as exc:
+            log(f"redirect_recordings: {exc}")
+    return moved
+
+
+def _restore_recordings(moved: dict[int, str]) -> None:
+    for index, src in moved.items():
+        try:
+            pactl("move-source-output", str(index), src)
+        except RuntimeError:
+            pass  # that recording has ended, or its mic is gone: it follows the default
+
+
+class PipeWireSession:
+    # pw-cat reads its stdin only as fast as the virtual mic is recorded, so keeping just
+    # ~20 ms queued in the pipe makes PipeWire's clock pace the output; a clock of our own
+    # drifts from it and leaves whatever pw-cat did not take at start-up as extra delay.
+    PIPE_FILL = int(0.02 * SR) * 4  # bytes
+    WRITE_PERIOD = 0.005
+
+    def __init__(self, blocks: queue.Queue) -> None:
+        self._stop = threading.Event()
+        self._capture: subprocess.Popen | None = None
+        self._player: subprocess.Popen | None = None
+        self._moved: dict[int, str] = {}
+        self._threads: list[threading.Thread] = []
+        self.output = JitterBuffer()
+        try:
+            mic = _pick_real_mic()
+            self.mic = _source_description(mic)
+            _create_virtual_mic()
+            # Not auto-connected: WirePlumber would route a playback stream to the speakers.
+            # It is linked by hand into the virtual mic's input port instead.
+            self._player = subprocess.Popen(
+                [
+                    "pw-cat", "--playback", "--raw", f"--rate={SR}", "--channels=1",
+                    "--format=f32", "--latency=30ms",
+                    "-P", f"{{ node.autoconnect = false node.name = {WRITER_NODE} "
+                          "application.name = VoiceMorph media.name = \"Voice Morph output\" }",
+                    "-",
+                ],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            _link_writer()
+            self._capture = subprocess.Popen(
+                [
+                    "parec", f"--device={mic}", "--client-name=VoiceMorph",
+                    "--stream-name=Voice Morph input", f"--rate={SR}", "--channels=1",
+                    "--format=float32le", "--raw", "--latency-msec=20",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            self._threads = [
+                threading.Thread(target=self._write_loop, daemon=True),
+                threading.Thread(target=self._capture_loop, args=(blocks,), daemon=True),
+            ]
+            for t in self._threads:
+                t.start()
+            # Only now that the virtual mic carries audio, make it the default.
+            prev = pactl("get-default-source")
+            if prev != VIRTUAL_SOURCE:
+                PREV_SOURCE_FILE.write_text(prev)
+            pactl("set-default-source", VIRTUAL_SOURCE)
+            self._moved = _redirect_recordings()
+        except Exception:
+            self.close()
+            raise
+
+    def _capture_loop(self, blocks: queue.Queue) -> None:
+        nbytes = BLOCK * 4
+        while not self._stop.is_set():
+            data = self._capture.stdout.read(nbytes)
+            if not data or len(data) < nbytes:
+                break
+            put_dropping_oldest(blocks, np.frombuffer(data, dtype=np.float32).copy())
+        put_dropping_oldest(blocks, None)
+
+    def _write_loop(self) -> None:
+        import array
+        import fcntl
+        import termios
+
+        fd = self._player.stdin.fileno()
+        queued = array.array("i", [0])
+        buf = np.zeros(SR, dtype=np.float32)
+        while not self._stop.wait(self.WRITE_PERIOD):
+            fcntl.ioctl(fd, termios.FIONREAD, queued)
+            need = (self.PIPE_FILL - queued[0]) // 4
+            if need < 80:
+                continue
+            chunk = buf[:need]
+            self.output.pull(chunk)
+            try:
+                self._player.stdin.write(chunk.tobytes())
+                self._player.stdin.flush()
+            except (BrokenPipeError, ValueError):
+                return
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._capture is not None:
+            self._capture.kill()
+            self._capture.wait()
+        for t in self._threads:
+            t.join(timeout=2.0)
+        if self._player is not None:
+            try:
+                self._player.stdin.close()
+                self._player.wait(timeout=1.5)
+            except Exception:
+                self._player.kill()
+        _restore_recordings(self._moved)
+        undo_system_changes()
+
+
+# ---------------------------------------------------------------------------
+# Windows: WASAPI + VB-Audio Virtual Cable
+# ---------------------------------------------------------------------------
+
+CABLE_PLAYBACK = "CABLE Input"   # we play into this
+CABLE_RECORDING = "CABLE Output"  # apps record this
+
+
+def _wasapi_devices(sd) -> tuple[int, list[dict]]:
+    for idx, api in enumerate(sd.query_hostapis()):
+        if "WASAPI" in api["name"]:
+            return idx, [d for d in sd.query_devices() if d["hostapi"] == idx]
+    raise RuntimeError("Windows audio (WASAPI) is not available.")
+
+
+class WindowsSession:
+    def __init__(self, blocks: queue.Queue) -> None:
+        import sounddevice as sd
+
+        import winaudio
+
+        self._streams: list[Any] = []
+        self._blocks = blocks
+        self.output = JitterBuffer()
+        # PortAudio lists devices once, at start: re-read them for plugged-in microphones.
+        sd._terminate()
+        sd._initialize()
+        _, devices = _wasapi_devices(sd)
+        cable = next(
+            (d for d in devices if CABLE_PLAYBACK in d["name"] and d["max_output_channels"] > 0), None
+        )
+        if cable is None:
+            raise RuntimeError(
+                "VB-Audio Virtual Cable is not installed. Run install.ps1 again to install it."
+            )
+        # Record the user's default microphone (asked of Windows now, not PortAudio's
+        # start-up snapshot), never the cable itself.
+        _, mic_name = winaudio.default_capture()
+        mic = next(
+            (d for d in devices if d["name"] == mic_name and d["max_input_channels"] > 0), None
+        )
+        if mic is None or CABLE_RECORDING in mic_name:
+            raise RuntimeError("No microphone found: pick one in Windows sound settings.")
+        self.mic = mic_name
+        mic_index = mic["index"]
+        wasapi = sd.WasapiSettings(auto_convert=True)
+        try:
+            def on_input(indata, frames, time_info, status):
+                put_dropping_oldest(blocks, indata[:, 0].copy())
+
+            def on_output(outdata, frames, time_info, status):
+                self.output.pull(outdata[:, 0])
+
+            self._streams = [
+                sd.InputStream(
+                    device=mic_index, samplerate=SR, channels=1, dtype="float32",
+                    blocksize=BLOCK, callback=on_input, extra_settings=wasapi,
+                ),
+                sd.OutputStream(
+                    device=cable["index"], samplerate=SR, channels=1, dtype="float32",
+                    blocksize=320, latency="low", callback=on_output, extra_settings=wasapi,
+                ),
+            ]
+            for s in self._streams:
+                s.start()
+            PREV_SOURCE_FILE.write_text(winaudio.default_capture()[0])
+            winaudio.set_default_capture(CABLE_RECORDING)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        for s in self._streams:
+            s.stop()
+            s.close()
+        if self._streams:
+            put_dropping_oldest(self._blocks, None)
+        self._streams = []
+        undo_system_changes()
+
+
+# ---------------------------------------------------------------------------
+
+def open_session(blocks: queue.Queue):
+    return WindowsSession(blocks) if sys.platform == "win32" else PipeWireSession(blocks)
+
+
+def undo_system_changes() -> None:
+    if sys.platform == "win32":
+        if PREV_SOURCE_FILE.exists():
+            try:
+                import winaudio
+
+                winaudio.restore_capture(PREV_SOURCE_FILE.read_text().strip())
+                PREV_SOURCE_FILE.unlink(missing_ok=True)
+            except Exception as exc:
+                log(f"restore default microphone: {exc}")
+        return
+    _remove_virtual_mic()
+
+
+def raise_priority() -> None:
+    """Windows: real-time audio must not starve behind other work (Linux: see the app's
+    systemd scope)."""
+    if sys.platform == "win32":
+        import ctypes
+
+        ABOVE_NORMAL_PRIORITY_CLASS = 0x8000
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)

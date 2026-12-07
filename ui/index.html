@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Voice Morph</title>
+  <link rel="icon" type="image/svg+xml" href="/voicemorph.svg" />
+  <link rel="stylesheet" href="/tokens.css" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <main class="shell">
+    <button class="power" id="power" aria-pressed="false" disabled>
+      <svg class="power-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>
+      <span class="power-label t-title" id="power-label">OFF</span>
+    </button>
+
+    <p class="status t-body" id="status">Starting…</p>
+    <p class="hint t-small muted" id="hint"></p>
+
+    <div class="meter" id="meter" aria-hidden="true"><div class="meter-fill" id="meter-fill"></div></div>
+
+    <section class="voices">
+      <label class="slider">
+        <span class="slider-head"><span class="t-label">Age</span><span class="t-mono muted" id="age-val"></span></span>
+        <input type="range" id="age" min="12" max="16" step="0.5" />
+        <span class="slider-ends t-small muted"><span>12</span><span>16</span></span>
+      </label>
+      <label class="slider">
+        <span class="slider-head"><span class="t-label">Boy / Girl</span><span class="t-mono muted" id="girl-val"></span></span>
+        <input type="range" id="girl" min="0" max="1" step="0.05" />
+        <span class="slider-ends t-small muted"><span>Boy</span><span>Girl</span></span>
+      </label>
+      <label class="slider">
+        <span class="slider-head"><span class="t-label">Pitch</span><span class="t-mono muted" id="pitch-val"></span></span>
+        <input type="range" id="pitch" min="-4" max="4" step="0.5" />
+        <span class="slider-ends t-small muted"><span>Lower</span><span>Higher</span></span>
+      </label>
+    </section>
+
+    <p class="toast t-small hidden" id="toast" role="alert"></p>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Voice Morph
+GenericName=Voice Changer
+Comment=Real-time voice changer and virtual microphone
+Exec=voicemorph
+Icon=voicemorph
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=voicemorph
