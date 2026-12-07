@@ -208,18 +208,28 @@ def _source_description(name: str) -> str:
 
 
 def _pick_real_mic() -> str:
-    """The microphone to record: the current default unless it is ours or a monitor."""
+    """The microphone to record. A plugged-in USB microphone wins over a built-in or
+    Bluetooth default (plugging one in does not make it the default, and a Bluetooth
+    headset's mic drops it to phone quality); otherwise the default. Never ours or a monitor."""
+    import json
+
+    bus = {
+        s["name"]: s["properties"].get("device.bus", "")
+        for s in json.loads(pactl("-f", "json", "list", "sources"))
+        if s["name"] != VIRTUAL_SOURCE and not s["name"].endswith(".monitor")
+        and s["properties"].get("device.class") != "monitor"
+    }
+    if not bus:
+        raise RuntimeError("No microphone found.")
     default = pactl("get-default-source")
-    if default and default != VIRTUAL_SOURCE and not default.endswith(".monitor"):
+    if default not in bus and PREV_SOURCE_FILE.exists():
+        default = PREV_SOURCE_FILE.read_text().strip()
+    if bus.get(default) == "usb":
         return default
-    if PREV_SOURCE_FILE.exists():
-        prev = PREV_SOURCE_FILE.read_text().strip()
-        if prev in _source_names():
-            return prev
-    for name in _source_names():
-        if name != VIRTUAL_SOURCE and not name.endswith(".monitor"):
-            return name
-    raise RuntimeError("No microphone found.")
+    usb = [name for name, b in bus.items() if b == "usb"]
+    if usb:
+        return usb[0]
+    return default if default in bus else next(iter(bus))
 
 
 def _create_virtual_mic() -> None:

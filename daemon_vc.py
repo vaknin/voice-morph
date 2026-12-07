@@ -115,20 +115,29 @@ def voice_target(voice: dict[str, float]) -> tuple[float, float]:
 
 
 class NoiseGate:
-    """Silences the output between words (room hiss), with a hold so word ends survive."""
+    """Silences the output between words (room hiss), with a hold so word ends survive.
+
+    Opens at GATE_DB or 8 dB above the microphone's own noise floor, whichever is higher:
+    USB microphones often hiss louder than -50 dBFS. The floor follows the quietest blocks
+    at once and rises only ~1.3 dB/s, so the pauses between words keep it down."""
 
     HOLD_S = 0.3
     RAMP = 160  # 10 ms
+    ABOVE_FLOOR = 10.0 ** (8.0 / 20.0)
+    FLOOR_RISE = 1.003  # per 20 ms block
 
     def __init__(self, threshold_db: float) -> None:
-        self.threshold = 10.0 ** (threshold_db / 20.0)
+        self.base = 10.0 ** (threshold_db / 20.0)
+        self.floor = self.base / self.ABOVE_FLOOR
         self.hold = 0
         self.gain = 0.0
 
     def apply(self, x: np.ndarray) -> np.ndarray:
         if len(x) == 0:
             return x
-        if float(np.sqrt(np.mean(x * x))) >= self.threshold:
+        rms = float(np.sqrt(np.mean(x * x)))
+        self.floor = min(rms, self.floor * self.FLOOR_RISE) if rms > 1e-6 else self.floor
+        if rms >= max(self.base, self.floor * self.ABOVE_FLOOR):
             self.hold = int(self.HOLD_S * vm_audio.SR)
         else:
             self.hold = max(0, self.hold - len(x))
