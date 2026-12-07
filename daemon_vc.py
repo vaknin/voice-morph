@@ -65,6 +65,25 @@ SPEAKER_FILE = (
     Path(os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     / "voicemorph" / "speaker.json"
 )
+PRESETS_FILE = SPEAKER_FILE.with_name("presets.json")
+TAKE_MAX_S = 60
+
+
+def load_presets() -> list[dict[str, Any]]:
+    try:
+        raw = json.loads(PRESETS_FILE.read_text(encoding="utf-8"))
+        return [{"name": str(p["name"]), "voice": clamp_voice(p["voice"])} for p in raw]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def save_presets(presets: list[dict[str, Any]]) -> None:
+    try:
+        PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PRESETS_FILE.write_text(json.dumps(presets, ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        log(f"save presets: {exc}")
+
 
 _EMIT_LOCK = threading.Lock()
 
@@ -185,6 +204,15 @@ class VoiceMorphDaemon:
         self.session_stop = threading.Event()
         self.stop_event = threading.Event()
 
+        # A/B and takes. "bypass" plays your real voice instead of the changed one, but only
+        # to you (Hear myself, take playback); the virtual mic always gets the changed voice.
+        self.bypass = False
+        self.recording = False
+        self.take_changed: list[np.ndarray] = []
+        self.take_original: list[np.ndarray] = []
+        self.player = None
+        self.presets = load_presets()
+
         vm_audio.raise_priority()
         # A previous run may have been killed while ON: start from a clean OFF.
         vm_audio.undo_system_changes()
@@ -198,6 +226,11 @@ class VoiceMorphDaemon:
             "listen": self.listen,
             "status": self.status,
             "voice": self.voice,
+            "bypass": self.bypass,
+            "recording": self.recording,
+            "take_s": round(sum(len(b) for b in self.take_changed) / vm_audio.SR, 1),
+            "playing": self.player is not None and self.player.active(),
+            "presets": self.presets,
             "mic": self.mic_desc,
             "virtual_mic": VIRTUAL_MIC_NAME,
             "all_apps": sys.platform != "win32",  # Linux moves apps that picked a mic by name
@@ -241,13 +274,57 @@ class VoiceMorphDaemon:
         self.want_listen = on
         self._apply()
 
+    def set_bypass(self, on: bool) -> None:
+        self.bypass = on
+        if self.player is not None and self.player.active():
+            self.play_take(True)  # restart the take in the other version
+        else:
+            self.emit_state()
+
+    def record(self, on: bool) -> None:
+        if on:
+            self.play_take(False)
+            self.take_changed, self.take_original = [], []
+        self.recording = on
+        self._apply()
+
+    def play_take(self, on: bool) -> None:
+        if self.player is not None:
+            self.player.stop()
+            self.player = None
+        if on and self.take_changed:
+            if self.recording:
+                self.recording = False
+                self._apply()
+            take = np.concatenate(self.take_original if self.bypass else self.take_changed)
+            self.player = vm_audio.play(take, on_done=self._take_done)
+        self.emit_state()
+
+    def _take_done(self) -> None:
+        """A take finished playing, or recording filled up: update capture and the UI."""
+        with self.cmd_lock:
+            self._apply()
+
+    def save_preset(self, name: str) -> None:
+        name = name.strip()[:40]
+        if not name:
+            return
+        self.presets = [p for p in self.presets if p["name"] != name] + [{"name": name, "voice": dict(self.voice)}]
+        save_presets(self.presets)
+        self.emit_state()
+
+    def delete_preset(self, name: str) -> None:
+        self.presets = [p for p in self.presets if p["name"] != name]
+        save_presets(self.presets)
+        self.emit_state()
+
     def _apply(self) -> None:
         """Bring the audio in line with want_on (virtual mic) and want_listen (monitor).
         Either needs the microphone recorded; only ON touches the system's devices."""
         if self.engine is None:  # still loading; _load_engine calls this again
             self.emit_state()
             return
-        need = self.want_on or self.want_listen
+        need = self.want_on or self.want_listen or self.recording
         if self.session is not None and (not need or self.session.virtual_mic != self.want_on):
             self._stop_session()
         if need and self.session is None:
@@ -340,7 +417,13 @@ class VoiceMorphDaemon:
                 session.output.push(out)
             monitor = self.monitor
             if monitor is not None:
-                monitor.output.push(out)
+                monitor.output.push(samples if self.bypass else out)
+            if self.recording:
+                self.take_changed.append(out)
+                self.take_original.append(samples)
+                if len(self.take_original) * vm_audio.BLOCK >= TAKE_MAX_S * vm_audio.SR:
+                    self.recording = False  # full: stop and let the UI know
+                    threading.Thread(target=self._take_done, daemon=True).start()
             now = time.monotonic()
             if now - last_emit >= 0.15:
                 last_emit = now
@@ -377,6 +460,16 @@ class VoiceMorphDaemon:
                         self.set_listen(bool(msg.get("on")))
                     elif cmd == "set_voice":
                         self.set_voice(msg.get("voice"))
+                    elif cmd == "set_bypass":
+                        self.set_bypass(bool(msg.get("on")))
+                    elif cmd == "record":
+                        self.record(bool(msg.get("on")))
+                    elif cmd == "play_take":
+                        self.play_take(bool(msg.get("on")))
+                    elif cmd == "save_preset":
+                        self.save_preset(str(msg.get("name", "")))
+                    elif cmd == "delete_preset":
+                        self.delete_preset(str(msg.get("name", "")))
                 except Exception as exc:
                     log(f"{cmd} failed: {exc}")
                     emit({"type": "error", "message": str(exc)})

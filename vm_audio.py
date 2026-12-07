@@ -559,6 +559,56 @@ def open_monitor():
     return WindowsMonitor() if sys.platform == "win32" else PipeWireMonitor()
 
 
+class Player:
+    """Plays a recorded take once to the default speakers/headphones. stop() never waits
+    for the playing thread, and on_done runs only when the take played to the end."""
+
+    def __init__(self, samples: np.ndarray, on_done) -> None:
+        self._stopped = threading.Event()
+        self._done = threading.Event()
+        self._proc: subprocess.Popen | None = None
+        threading.Thread(target=self._run, args=(samples, on_done), daemon=True).start()
+
+    def _run(self, samples: np.ndarray, on_done) -> None:
+        try:
+            if sys.platform == "win32":
+                import sounddevice as sd
+
+                sd.play(samples, SR)
+                while sd.get_stream().active and not self._stopped.is_set():
+                    self._stopped.wait(0.05)
+            else:
+                self._proc = _pw_cat('media.name = "Voice Morph take" media.role = Music')
+                if self._stopped.is_set():  # stop() ran before the process existed
+                    self._proc.kill()
+                else:
+                    self._proc.stdin.write(samples.astype(np.float32).tobytes())
+                    self._proc.stdin.close()
+                    self._proc.wait()
+        except (OSError, ValueError) as exc:
+            log(f"take playback: {exc}")
+        finally:
+            self._done.set()
+        if not self._stopped.is_set():
+            on_done()
+
+    def active(self) -> bool:
+        return not self._done.is_set()
+
+    def stop(self) -> None:
+        self._stopped.set()
+        if sys.platform == "win32":
+            import sounddevice as sd
+
+            sd.stop()
+        elif self._proc is not None:
+            self._proc.kill()
+
+
+def play(samples: np.ndarray, on_done) -> Player:
+    return Player(samples, on_done)
+
+
 def undo_system_changes() -> None:
     if sys.platform == "win32":
         if PREV_SOURCE_FILE.exists():
