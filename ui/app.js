@@ -28,7 +28,10 @@
     power.setAttribute("aria-pressed", String(state.on));
     power.classList.toggle("busy", busy);
     $("power-label").textContent = state.on ? "ON" : "OFF";
-    $("meter").classList.toggle("visible", state.on);
+    $("meter").classList.toggle("visible", state.on || state.listen);
+    const listen = $("listen");
+    listen.disabled = state.status === "loading" || state.status === "starting";
+    listen.setAttribute("aria-pressed", String(!!state.listen));
 
     const status = $("status");
     const hint = $("hint");
@@ -48,8 +51,13 @@
       status.textContent = state.error || "Something went wrong.";
       hint.textContent = "Your microphone is unchanged.";
     } else {
-      status.textContent = "Off. Your microphone is unchanged.";
+      status.textContent = state.listen
+        ? "Previewing: only you hear the new voice. Your microphone is unchanged."
+        : "Off. Your microphone is unchanged.";
       hint.textContent = "";
+    }
+    if (state.listen && state.status !== "error") {
+      hint.textContent += (hint.textContent ? " " : "") + "Use headphones while listening, or it will echo.";
     }
 
     renderSliders();
@@ -99,7 +107,7 @@
       }
       render();
     } else if (msg.type === "level") {
-      if (state.on) renderLevel(msg);
+      if (state.on || state.listen) renderLevel(msg);
     } else if (msg.type === "error") {
       toast(msg.message || "Engine error");
     }
@@ -121,6 +129,9 @@
   }
 
   $("power").addEventListener("click", toggle);
+  $("listen").addEventListener("click", () => {
+    if (state.status !== "loading") send({ cmd: "set_listen", on: !state.listen });
+  });
   document.addEventListener("keydown", (e) => {
     if (e.key === " " && e.target === document.body) {
       e.preventDefault();

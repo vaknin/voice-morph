@@ -2,6 +2,7 @@
 numpy>=1.26
 scipy>=1.11
 pyworld-prebuilt==0.3.6.post1
+pylibrb==0.1.2
 sounddevice>=0.5
 pycaw==20260927
 comtypes>=1.4.8

@@ -1,3 +1,4 @@
 numpy>=1.26
 scipy>=1.11
 pyworld-prebuilt==0.3.6.post1
+pylibrb==0.1.2

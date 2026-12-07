@@ -22,7 +22,7 @@ impl WorkerHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Value>();
         let (events_tx, _) = broadcast::channel::<String>(256);
         let state = Arc::new(RwLock::new(json!({
-            "type": "state", "on": false, "status": "loading", "voice": settings.voice,
+            "type": "state", "on": false, "listen": false, "status": "loading", "voice": settings.voice,
             "mic": "", "error": ""
         })));
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -39,7 +39,7 @@ impl WorkerHandle {
     /// Accepts only the commands the UI may send.
     pub fn send_ui_command(&self, cmd: Value) {
         match cmd.get("cmd").and_then(|c| c.as_str()) {
-            Some("set_on" | "set_voice" | "get_state") => {
+            Some("set_on" | "set_listen" | "set_voice" | "get_state") => {
                 let _ = self.cmd_tx.send(cmd);
             }
             _ => {}

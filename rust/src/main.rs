@@ -184,8 +184,8 @@ fn main() {
 
     let window = WindowBuilder::new()
         .with_title("Voice Morph")
-        .with_inner_size(LogicalSize::new(420.0, 560.0))
-        .with_min_inner_size(LogicalSize::new(360.0, 480.0))
+        .with_inner_size(LogicalSize::new(420.0, 640.0))
+        .with_min_inner_size(LogicalSize::new(360.0, 520.0))
         .build(&event_loop)
         .expect("window");
 

@@ -298,14 +298,61 @@ def _restore_recordings(moved: dict[int, str]) -> None:
             pass  # that recording has ended, or its mic is gone: it follows the default
 
 
-class PipeWireSession:
-    # pw-cat reads its stdin only as fast as the virtual mic is recorded, so keeping just
-    # ~20 ms queued in the pipe makes PipeWire's clock pace the output; a clock of our own
-    # drifts from it and leaves whatever pw-cat did not take at start-up as extra delay.
-    PIPE_FILL = int(0.02 * SR) * 4  # bytes
-    WRITE_PERIOD = 0.005
+# pw-cat reads its stdin only as fast as its stream plays, so keeping just ~20 ms queued in
+# the pipe makes PipeWire's clock pace the output; a clock of our own drifts from it and
+# leaves whatever pw-cat did not take at start-up as extra delay.
+PIPE_FILL = int(0.02 * SR) * 4  # bytes
+WRITE_PERIOD = 0.005
 
-    def __init__(self, blocks: queue.Queue) -> None:
+
+def _pw_cat(props: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [
+            "pw-cat", "--playback", "--raw", f"--rate={SR}", "--channels=1", "--format=f32",
+            "--latency=30ms", "-P", f"{{ application.name = VoiceMorph {props} }}", "-",
+        ],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def _feed(player: subprocess.Popen, source: JitterBuffer, stop: threading.Event) -> None:
+    import array
+    import fcntl
+    import termios
+
+    fd = player.stdin.fileno()
+    queued = array.array("i", [0])
+    buf = np.zeros(SR, dtype=np.float32)
+    while not stop.wait(WRITE_PERIOD):
+        fcntl.ioctl(fd, termios.FIONREAD, queued)
+        need = (PIPE_FILL - queued[0]) // 4
+        if need < 80:
+            continue
+        chunk = buf[:need]
+        source.pull(chunk)
+        try:
+            player.stdin.write(chunk.tobytes())
+            player.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            return
+
+
+def _close_player(player: subprocess.Popen | None) -> None:
+    if player is None:
+        return
+    try:
+        player.stdin.close()
+        player.wait(timeout=1.5)
+    except Exception:
+        player.kill()
+
+
+class PipeWireSession:
+    """Records the microphone; with virtual_mic, also plays `output` into the virtual
+    microphone and makes it the default (ON). Without, it only records (preview)."""
+
+    def __init__(self, blocks: queue.Queue, virtual_mic: bool) -> None:
+        self.virtual_mic = virtual_mic
         self._stop = threading.Event()
         self._capture: subprocess.Popen | None = None
         self._player: subprocess.Popen | None = None
@@ -315,20 +362,17 @@ class PipeWireSession:
         try:
             mic = _pick_real_mic()
             self.mic = _source_description(mic)
-            _create_virtual_mic()
-            # Not auto-connected: WirePlumber would route a playback stream to the speakers.
-            # It is linked by hand into the virtual mic's input port instead.
-            self._player = subprocess.Popen(
-                [
-                    "pw-cat", "--playback", "--raw", f"--rate={SR}", "--channels=1",
-                    "--format=f32", "--latency=30ms",
-                    "-P", f"{{ node.autoconnect = false node.name = {WRITER_NODE} "
-                          "application.name = VoiceMorph media.name = \"Voice Morph output\" }",
-                    "-",
-                ],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            _link_writer()
+            if virtual_mic:
+                _create_virtual_mic()
+                # Not auto-connected: WirePlumber would route a playback stream to the
+                # speakers. It is linked by hand into the virtual mic's input port instead.
+                self._player = _pw_cat(
+                    f'node.autoconnect = false node.name = {WRITER_NODE} '
+                    'media.name = "Voice Morph output"'
+                )
+                _link_writer()
+                self._threads.append(threading.Thread(
+                    target=_feed, args=(self._player, self.output, self._stop), daemon=True))
             self._capture = subprocess.Popen(
                 [
                     "parec", f"--device={mic}", "--client-name=VoiceMorph",
@@ -337,18 +381,17 @@ class PipeWireSession:
                 ],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
-            self._threads = [
-                threading.Thread(target=self._write_loop, daemon=True),
-                threading.Thread(target=self._capture_loop, args=(blocks,), daemon=True),
-            ]
+            self._threads.append(
+                threading.Thread(target=self._capture_loop, args=(blocks,), daemon=True))
             for t in self._threads:
                 t.start()
-            # Only now that the virtual mic carries audio, make it the default.
-            prev = pactl("get-default-source")
-            if prev != VIRTUAL_SOURCE:
-                PREV_SOURCE_FILE.write_text(prev)
-            pactl("set-default-source", VIRTUAL_SOURCE)
-            self._moved = _redirect_recordings()
+            if virtual_mic:
+                # Only now that the virtual mic carries audio, make it the default.
+                prev = pactl("get-default-source")
+                if prev != VIRTUAL_SOURCE:
+                    PREV_SOURCE_FILE.write_text(prev)
+                pactl("set-default-source", VIRTUAL_SOURCE)
+                self._moved = _redirect_recordings()
         except Exception:
             self.close()
             raise
@@ -362,42 +405,35 @@ class PipeWireSession:
             put_dropping_oldest(blocks, np.frombuffer(data, dtype=np.float32).copy())
         put_dropping_oldest(blocks, None)
 
-    def _write_loop(self) -> None:
-        import array
-        import fcntl
-        import termios
-
-        fd = self._player.stdin.fileno()
-        queued = array.array("i", [0])
-        buf = np.zeros(SR, dtype=np.float32)
-        while not self._stop.wait(self.WRITE_PERIOD):
-            fcntl.ioctl(fd, termios.FIONREAD, queued)
-            need = (self.PIPE_FILL - queued[0]) // 4
-            if need < 80:
-                continue
-            chunk = buf[:need]
-            self.output.pull(chunk)
-            try:
-                self._player.stdin.write(chunk.tobytes())
-                self._player.stdin.flush()
-            except (BrokenPipeError, ValueError):
-                return
-
     def close(self) -> None:
         self._stop.set()
         if self._capture is not None:
             self._capture.kill()
             self._capture.wait()
         for t in self._threads:
-            t.join(timeout=2.0)
-        if self._player is not None:
-            try:
-                self._player.stdin.close()
-                self._player.wait(timeout=1.5)
-            except Exception:
-                self._player.kill()
-        _restore_recordings(self._moved)
-        undo_system_changes()
+            if t.ident is not None:
+                t.join(timeout=2.0)
+        _close_player(self._player)
+        if self.virtual_mic:
+            _restore_recordings(self._moved)
+            undo_system_changes()
+
+
+class PipeWireMonitor:
+    """Plays the converted voice to the default speakers/headphones ("Hear myself")."""
+
+    def __init__(self) -> None:
+        self.output = JitterBuffer()
+        self._stop = threading.Event()
+        self._player = _pw_cat('media.name = "Voice Morph preview" media.role = Music')
+        self._thread = threading.Thread(
+            target=_feed, args=(self._player, self.output, self._stop), daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        _close_player(self._player)
 
 
 # ---------------------------------------------------------------------------
@@ -416,11 +452,15 @@ def _wasapi_devices(sd) -> tuple[int, list[dict]]:
 
 
 class WindowsSession:
-    def __init__(self, blocks: queue.Queue) -> None:
+    """Records the microphone; with virtual_mic, also plays `output` into VB-Audio Virtual
+    Cable and makes "CABLE Output" the default recording device (ON)."""
+
+    def __init__(self, blocks: queue.Queue, virtual_mic: bool) -> None:
         import sounddevice as sd
 
         import winaudio
 
+        self.virtual_mic = virtual_mic
         self._streams: list[Any] = []
         self._blocks = blocks
         self.output = JitterBuffer()
@@ -431,9 +471,9 @@ class WindowsSession:
         cable = next(
             (d for d in devices if CABLE_PLAYBACK in d["name"] and d["max_output_channels"] > 0), None
         )
-        if cable is None:
+        if virtual_mic and cable is None:
             raise RuntimeError(
-                "VB-Audio Virtual Cable is not installed. Run install.ps1 again to install it."
+                "VB-Audio Virtual Cable is not installed. Run the Voice Morph installer again to install it."
             )
         # Record the user's default microphone (asked of Windows now, not PortAudio's
         # start-up snapshot), never the cable itself.
@@ -444,7 +484,6 @@ class WindowsSession:
         if mic is None or CABLE_RECORDING in mic_name:
             raise RuntimeError("No microphone found: pick one in Windows sound settings.")
         self.mic = mic_name
-        mic_index = mic["index"]
         wasapi = sd.WasapiSettings(auto_convert=True)
         try:
             def on_input(indata, frames, time_info, status):
@@ -455,18 +494,20 @@ class WindowsSession:
 
             self._streams = [
                 sd.InputStream(
-                    device=mic_index, samplerate=SR, channels=1, dtype="float32",
+                    device=mic["index"], samplerate=SR, channels=1, dtype="float32",
                     blocksize=BLOCK, callback=on_input, extra_settings=wasapi,
                 ),
-                sd.OutputStream(
+            ]
+            if virtual_mic:
+                self._streams.append(sd.OutputStream(
                     device=cable["index"], samplerate=SR, channels=1, dtype="float32",
                     blocksize=320, latency="low", callback=on_output, extra_settings=wasapi,
-                ),
-            ]
+                ))
             for s in self._streams:
                 s.start()
-            PREV_SOURCE_FILE.write_text(winaudio.default_capture()[0])
-            winaudio.set_default_capture(CABLE_RECORDING)
+            if virtual_mic:
+                PREV_SOURCE_FILE.write_text(winaudio.default_capture()[0])
+                winaudio.set_default_capture(CABLE_RECORDING)
         except Exception:
             self.close()
             raise
@@ -478,13 +519,44 @@ class WindowsSession:
         if self._streams:
             put_dropping_oldest(self._blocks, None)
         self._streams = []
-        undo_system_changes()
+        if self.virtual_mic:
+            undo_system_changes()
+
+
+class WindowsMonitor:
+    """Plays the converted voice to the default speakers/headphones ("Hear myself")."""
+
+    def __init__(self) -> None:
+        import sounddevice as sd
+
+        self.output = JitterBuffer()
+
+        def on_output(outdata, frames, time_info, status):
+            self.output.pull(outdata[:, 0])
+
+        # WASAPI's own default output (PortAudio's overall default may be an MME device).
+        api, _ = _wasapi_devices(sd)
+        self._stream = sd.OutputStream(
+            device=sd.query_hostapis(api)["default_output_device"], samplerate=SR, channels=1,
+            dtype="float32", blocksize=320, latency="low", callback=on_output,
+            extra_settings=sd.WasapiSettings(auto_convert=True),
+        )
+        self._stream.start()
+
+    def close(self) -> None:
+        self._stream.stop()
+        self._stream.close()
 
 
 # ---------------------------------------------------------------------------
 
-def open_session(blocks: queue.Queue):
-    return WindowsSession(blocks) if sys.platform == "win32" else PipeWireSession(blocks)
+def open_session(blocks: queue.Queue, virtual_mic: bool):
+    cls = WindowsSession if sys.platform == "win32" else PipeWireSession
+    return cls(blocks, virtual_mic)
+
+
+def open_monitor():
+    return WindowsMonitor() if sys.platform == "win32" else PipeWireMonitor()
 
 
 def undo_system_changes() -> None:

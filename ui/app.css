@@ -42,6 +42,23 @@ body { overflow: hidden; user-select: none; -webkit-user-select: none; }
 .power.busy { animation: pulse 1.2s var(--ease) infinite; }
 .power-icon { width: 44px; height: 44px; }
 
+.listen {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-s);
+  padding: 8px 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-low);
+  color: var(--text);
+  cursor: pointer;
+}
+.listen:hover:not(:disabled) { border-color: var(--accent); }
+.listen:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.listen:disabled { cursor: progress; opacity: 0.6; }
+.listen[aria-pressed="true"] { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+.listen-icon { width: 18px; height: 18px; }
+
 .status { min-height: 22px; max-width: 340px; }
 .hint { min-height: 16px; max-width: 340px; }
 .muted { color: var(--muted); }

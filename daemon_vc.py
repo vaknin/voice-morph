@@ -17,11 +17,12 @@ stdout carries JSON events only; logs go to stderr.
 Commands (stdin):
   {"cmd": "get_state"}
   {"cmd": "set_on", "on": true}
+  {"cmd": "set_listen", "on": true}   # hear the new voice on the speakers/headphones
   {"cmd": "set_voice", "voice": {"age": 14.0, "girl": 0.0, "pitch": 0.0}}
   {"cmd": "quit"}
 
 Events (stdout):
-  {"type": "state", "on": bool, "status": "loading|off|starting|on|error",
+  {"type": "state", "on": bool, "listen": bool, "status": "loading|off|starting|on|error",
    "voice": {"age": float, "girl": float, "pitch": float}, "mic": str, "virtual_mic": str,
    "all_apps": bool, "error": str}
   {"type": "level", "in_db": float, "out_db": float, "load": float, "underruns": int,
@@ -164,12 +165,15 @@ class VoiceMorphDaemon:
         self.cmd_lock = threading.Lock()
 
         self.on = False
+        self.listen = False
         self.want_on = False
+        self.want_listen = False
         self.status = "loading"
         self.error = ""
         self.mic_desc = ""
 
         self.session = None
+        self.monitor = None
         self.process_thread: threading.Thread | None = None
         self.session_stop = threading.Event()
         self.stop_event = threading.Event()
@@ -184,6 +188,7 @@ class VoiceMorphDaemon:
         emit({
             "type": "state",
             "on": self.on,
+            "listen": self.listen,
             "status": self.status,
             "voice": self.voice,
             "mic": self.mic_desc,
@@ -205,8 +210,7 @@ class VoiceMorphDaemon:
             self.engine = engine
             self.status = "off"
             self.set_voice(self.voice)
-            if self.want_on:
-                self._start()
+            self._apply()
             self.emit_state()
 
     # -- commands --------------------------------------------------------------
@@ -220,38 +224,63 @@ class VoiceMorphDaemon:
 
     def set_on(self, on: bool) -> None:
         self.want_on = on
-        if self.engine is None:  # still loading; _load_engine starts it
+        self._apply()
+
+    def set_listen(self, on: bool) -> None:
+        self.want_listen = on
+        self._apply()
+
+    def _apply(self) -> None:
+        """Bring the audio in line with want_on (virtual mic) and want_listen (monitor).
+        Either needs the microphone recorded; only ON touches the system's devices."""
+        if self.engine is None:  # still loading; _load_engine calls this again
             self.emit_state()
             return
-        if on and not self.on:
-            self._start()
-        elif not on and self.on:
-            self._stop()
+        need = self.want_on or self.want_listen
+        if self.session is not None and (not need or self.session.virtual_mic != self.want_on):
+            self._stop_session()
+        if need and self.session is None:
+            self._start_session(virtual_mic=self.want_on)
+        if self.want_listen and self.monitor is None and self.session is not None:
+            try:
+                self.monitor = vm_audio.open_monitor()
+            except Exception as exc:
+                log(f"monitor failed: {exc}")
+                self.want_listen = False
+                emit({"type": "error", "message": f"Could not play to your speakers: {exc}"})
+        elif not self.want_listen and self.monitor is not None:
+            monitor, self.monitor = self.monitor, None
+            monitor.close()
+        self.on = self.session is not None and self.session.virtual_mic
+        self.listen = self.monitor is not None
+        if self.status != "error" or self.on or self.listen:
+            self.status = "on" if self.on else "off"
         self.emit_state()
 
-    def _start(self) -> None:
-        self.status, self.error = "starting", ""
-        self.emit_state()
+    def _start_session(self, virtual_mic: bool) -> None:
+        if virtual_mic:
+            self.status, self.error = "starting", ""
+            self.emit_state()
         with self.engine_lock:
             self.engine.reset()
         blocks: queue.Queue = queue.Queue(maxsize=50)  # ~1 s of 20 ms blocks
         try:
-            self.session = vm_audio.open_session(blocks)
+            self.session = vm_audio.open_session(blocks, virtual_mic)
         except Exception as exc:
             log(f"start failed: {exc}")
             self.session = None
-            self.want_on = False
+            self.want_on = self.want_listen = False
             self.status, self.error = "error", f"Could not turn on: {exc}"
             return
+        self.error = ""
         self.mic_desc = self.session.mic
         self.session_stop.clear()
         self.process_thread = threading.Thread(
-            target=self._process_loop, args=(blocks, self.session.output), daemon=True
+            target=self._process_loop, args=(blocks, self.session), daemon=True
         )
         self.process_thread.start()
-        self.on, self.status = True, "on"
 
-    def _stop(self) -> None:
+    def _stop_session(self) -> None:
         self.session_stop.set()
         if self.session is not None:
             self.session.close()  # ends capture, which ends the processing loop
@@ -259,13 +288,10 @@ class VoiceMorphDaemon:
         if self.process_thread is not None:
             self.process_thread.join(timeout=2.0)
             self.process_thread = None
-        self.on = False
-        if self.status != "error":
-            self.status = "off"
 
     # -- audio ---------------------------------------------------------------------
 
-    def _process_loop(self, blocks: queue.Queue, output: vm_audio.JitterBuffer) -> None:
+    def _process_loop(self, blocks: queue.Queue, session) -> None:
         from scipy.signal import lfilter
 
         gate = NoiseGate(GATE_DB)
@@ -292,7 +318,11 @@ class VoiceMorphDaemon:
                 out = self.engine.process_chunk(samples)
             load = 0.8 * load + 0.2 * ((time.perf_counter() - t0) * 1000.0 / block_ms)
             out = np.clip(gate.apply(out), -1.0, 1.0).astype(np.float32, copy=False)
-            output.push(out)
+            if session.virtual_mic:
+                session.output.push(out)
+            monitor = self.monitor
+            if monitor is not None:
+                monitor.output.push(out)
             now = time.monotonic()
             if now - last_emit >= 0.15:
                 last_emit = now
@@ -301,8 +331,8 @@ class VoiceMorphDaemon:
                     "in_db": round(_db(samples), 1),
                     "out_db": round(_db(out) if len(out) else -96.0, 1),
                     "load": round(load, 2),
-                    "underruns": output.underruns,
-                    "buffer_ms": output.target_ms,
+                    "underruns": session.output.underruns,
+                    "buffer_ms": session.output.target_ms,
                 })
 
     # -- main ----------------------------------------------------------------------
@@ -325,6 +355,8 @@ class VoiceMorphDaemon:
                         self.emit_state()
                     elif cmd == "set_on":
                         self.set_on(bool(msg.get("on")))
+                    elif cmd == "set_listen":
+                        self.set_listen(bool(msg.get("on")))
                     elif cmd == "set_voice":
                         self.set_voice(msg.get("voice"))
                 except Exception as exc:
@@ -341,10 +373,10 @@ class VoiceMorphDaemon:
                 pass
         finally:
             with self.cmd_lock:
-                if self.on:
-                    self._stop()
-                else:
-                    vm_audio.undo_system_changes()
+                self.want_on = self.want_listen = False
+                if self.engine is not None:
+                    self._apply()
+                vm_audio.undo_system_changes()
 
 
 if __name__ == "__main__":
