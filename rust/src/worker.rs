@@ -85,7 +85,7 @@ async fn supervisor_loop(
         let mut stdin = child.stdin.take().expect("piped stdin");
         let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
 
-        // Older settings held a voice name; only slider values are sent back.
+        // Older settings held a voice name; only what the engine reported is sent back.
         if let Some(voice) = settings.voice.as_ref().filter(|v| v.is_object()) {
             let cmd = json!({ "cmd": "set_voice", "voice": voice });
             let _ = stdin.write_all(format!("{cmd}\n").as_bytes()).await;

@@ -1,9 +1,9 @@
 """
-Voice Morph's RVC engine: your words, accent and intonation in a teenager's voice.
+Voice Morph's RVC engine: your words, accent and intonation in another voice.
 
 RVC (Retrieval-based Voice Conversion, v2) keeps what you say (HuBERT content features of
 your voice) and how you say it (your pitch contour, measured by RMVPE and shifted up to the
-target), and re-synthesises it with a model trained on a teenager's voice. It runs as
+target), and re-synthesises it with a model trained on the other voice. It runs as
 ONNX models on the CPU (OpenVINO, which ran the generator ~35% and HuBERT ~30% faster than
 onnxruntime here), streaming like RVC's own realtime GUI and w-okada's voice changer: every
 BLOCK of new audio, HuBERT and the generator see the block plus CONTEXT seconds of the past,
@@ -15,7 +15,7 @@ Ryzen 7 5700U) + the player's margin; ~1 s in all. All three networks run one af
 other on one worker thread with all THREADS. The compute per block barely depends on the
 block (HuBERT and the generator see the whole 1 s context every time): 0.5 s blocks keep it
 at ~60% of real time on that laptop; 0.25/0.35 s blocks took 80-110% and lost audio.
-Model files (hubert.onnx, rmvpe.onnx, rmvpe_mel.npy and <VOICE>_B<ms>_C<ms>_X<ms>.onnx, the
+Model files (hubert.onnx, rmvpe.onnx, rmvpe_mel.npy and, per voice, <id>_B<ms>_C<ms>_X<ms>.onnx, the
 generator exported for this BLOCK/CONTEXT/XFADE) live in ~/.local/share/voicemorph/rvc
 (Windows: %LOCALAPPDATA%\\voicemorph\\rvc).
 
@@ -38,6 +38,7 @@ import queue
 import sys
 import threading
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import openvino as ov
@@ -45,7 +46,7 @@ import pylibrb as rb
 from scipy.signal import butter, resample_poly, sosfilt
 
 SR = 16000                   # input (HuBERT and RMVPE run at 16 kHz)
-OUT_SR = 48000               # output: the generator's 40 kHz, resampled
+OUT_SR = 48000               # output: the generator's own rate (Voice.sr), resampled
 UP = OUT_SR // SR
 CHUNK_SAMPLES = 320          # the daemon's 20 ms blocks
 BLOCK_S = 0.5                # new audio per inference
@@ -59,14 +60,24 @@ SEARCH = 160                 # 10 ms SOLA search
 # stretch; skipping is kept for a machine that stays too slow.
 MAX_BACKLOG = 4
 
-# The one voice: Kikoto Kurage, a teen boy (CV: Kikyo Hiroto; licence/credit in README in the
-# model folder). Swept on Aviv's 63 s Hebrew clip (his voice ~80 Hz) at +3..+18 semitones
-# against Amitaro +12..+24, Shigure +3..+12 and Tsukuyomi +15..+22: Kurage at +12 (output
-# ~160 Hz) scored best and most even (DNSMOS 3.29, 2 s-local DNSMOS mean 2.91, 10th
-# percentile 2.59, CER 5.6%); the girls lost quality at girls' pitches (Amitaro +18..+24:
-# DNSMOS 3.01-2.85, CER 10-13%), Shigure and Tsukuyomi were below Kurage at every key.
-VOICE = "kurage"
-DEFAULT_KEY = 12.0
+
+class Voice(NamedTuple):
+    name: str    # shown in the app
+    sr: int      # the generator's output rate
+    key: float   # semitones: where it measured best for an adult man's voice (~80 Hz)
+    lo: float    # the slider's range: where it stays natural
+    hi: float
+
+
+# The voices, in the app's order; those whose model file is installed are offered. A voice
+# is in this list only if it measured like Kurage on Aviv's 63 s Hebrew clip (his voice
+# ~80 Hz): DNSMOS, DNSMOS of every 2 s stretch (mean and 10th percentile) and Hebrew CER.
+# Licences and credits: README in the model folder.
+VOICES = {
+    # Kikoto Kurage (CV: Kikyo Hiroto). Swept at +3..+18: +12 (output ~160 Hz) scored best
+    # and most even (DNSMOS 3.29, local mean 2.91, 10th percentile 2.59, CER 5.6%).
+    "kurage": Voice("Teen boy", 40000, 12.0, 9.0, 15.0),
+}
 
 # No input gate: every sound of the input goes through the voice model, breaths, laughs,
 # coughs and the room included. The voice model only re-voices speech: for laughs, coughs,
@@ -118,9 +129,10 @@ class RVCEngine:
     CHUNK = CHUNK_SAMPLES
     OUT_SR = OUT_SR
 
-    def __init__(self, block_s: float = BLOCK_S, context_s: float = CONTEXT_S,
+    def __init__(self, voice: str | None = None, block_s: float = BLOCK_S, context_s: float = CONTEXT_S,
                  threads: int = THREADS, xfade_s: float = XFADE_S, threaded: bool = True) -> None:
         self.dir = model_dir()
+        self.threads = threads
         self.block = int(round(block_s * 100)) * 160
         self.context = int(round(context_s * 100)) * 160
         self.xfade = int(round(xfade_s * 100)) * 160
@@ -139,9 +151,15 @@ class RVCEngine:
         t = np.linspace(0.0, 1.0, self.oxfade, dtype=np.float32)
         self.fade_in = np.sin(0.5 * np.pi * t) ** 2
         self.fade_out = 1.0 - self.fade_in
-        self.key = DEFAULT_KEY
         self.hp_sos = butter(4, HIGHPASS_HZ, "highpass", fs=SR, output="sos")
-        self.gen = _Net(self.dir / f"{VOICE}_B{self.block // 16}_C{self.context // 16}_X{self.xfade // 16}.onnx", threads)
+        self.shape = f"_B{self.block // 16}_C{self.context // 16}_X{self.xfade // 16}"
+        self.voices = {i: v for i, v in VOICES.items() if (self.dir / f"{i}{self.shape}.onnx").exists()}
+        if not self.voices:
+            raise FileNotFoundError(f"no voice model for {self.shape} in {self.dir}")
+        self.voice = voice if voice in self.voices else next(iter(self.voices))
+        self.key = self.voices[self.voice].key
+        self.gen, self.gen_sr = self._load(self.voice), self.voices[self.voice].sr
+        self.voice_lock = threading.Lock()  # one voice loads at a time
         self.lock = threading.Lock()        # analysis state (input history, pitch cache)
         self.synth_lock = threading.Lock()  # synthesis state (generator, SOLA tail)
         self.out_lock = threading.Lock()
@@ -151,13 +169,6 @@ class RVCEngine:
         # them from stalling the first words into a skipped block.
         self.hubert.run({"x": np.zeros((1, self.win), dtype=np.float32)})
         self._f0(np.zeros(self.f0_len, dtype=np.float32))
-        self.gen.run({
-            "feats": np.zeros((1, self.p_len, 768), dtype=np.float32),
-            "p_len": np.array([self.p_len], dtype=np.int64),
-            "pitch": np.ones((1, self.p_len), dtype=np.int64),
-            "pitchf": np.zeros((1, self.p_len), dtype=np.float32),
-            "sid": np.array([0], dtype=np.int64),
-        })
         self.reset()
         self.jobs: queue.Queue = queue.Queue()
         if threaded:
@@ -165,9 +176,32 @@ class RVCEngine:
 
     # -- interface -------------------------------------------------------------------
 
+    def set_voice(self, voice: str) -> None:
+        """Switch to another installed voice. Loading its model takes a second or two; audio
+        keeps flowing in the old voice meanwhile."""
+        with self.voice_lock:
+            if voice == self.voice:
+                return
+            gen = self._load(voice)
+            with self.synth_lock:
+                self.gen, self.gen_sr, self.voice = gen, self.voices[voice].sr, voice
+
     def set_key(self, semitones: float) -> None:
         """Transpose the speaker's pitch by a fixed number of semitones (the app's slider)."""
         self.key = float(semitones)
+
+    def _load(self, voice: str) -> _Net:
+        gen = _Net(self.dir / f"{voice}{self.shape}.onnx", self.threads)
+        # The first run of a compiled model is slow (memory planning); doing it now keeps it
+        # from stalling the first words into a skipped block.
+        gen.run({
+            "feats": np.zeros((1, self.p_len, 768), dtype=np.float32),
+            "p_len": np.array([self.p_len], dtype=np.int64),
+            "pitch": np.ones((1, self.p_len), dtype=np.int64),
+            "pitchf": np.zeros((1, self.p_len), dtype=np.float32),
+            "sid": np.array([0], dtype=np.int64),
+        })
+        return gen
 
     def reset(self) -> None:
         with self.lock, self.synth_lock, self.out_lock:
@@ -360,7 +394,8 @@ class RVCEngine:
                     "pitchf": job["pitchf"],
                     "sid": np.array([0], dtype=np.int64),
                 }).reshape(-1)
-                y = self._fill(resample_poly(audio, 6, 5).astype(np.float32), dry, job["dry"])  # 40 -> 48 kHz
+                g = math.gcd(OUT_SR, self.gen_sr)
+                y = self._fill(resample_poly(audio, OUT_SR // g, self.gen_sr // g).astype(np.float32), dry, job["dry"])
             else:
                 y = self._shifted(job["dry"])  # skipped: the machine fell behind
             # SOLA: find where the new audio best continues the previous block's tail.

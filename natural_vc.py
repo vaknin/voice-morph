@@ -13,6 +13,8 @@ Measured 7 Dec on a HyperX SoloCast recording (DNSMOS overall, source 2.68): Rub
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import numpy as np
 import pylibrb as rb
 
@@ -23,9 +25,17 @@ BLOCK = 320                 # 20 ms per process() call
 FORMANT_PER_SEMITONE = 0.009
 
 
+class Voice(NamedTuple):
+    name: str
+    key: float  # semitones: the default, and the slider's range
+    lo: float
+    hi: float
+
+
 class NaturalEngine:
     CHUNK = BLOCK
     OUT_SR = SR  # the daemon upsamples it for playback
+    voices = {"shift": Voice("Pitch shift", 9.0, 0.0, 24.0)}
 
     def __init__(self) -> None:
         self.key = 0.0

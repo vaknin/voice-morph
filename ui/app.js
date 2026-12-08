@@ -1,9 +1,9 @@
 (() => {
   const $ = (id) => document.getElementById(id);
-  let state = { on: false, status: "loading", voice: null, mic: "", error: "" };
-  const SLIDERS = ["semitones"];
-  // Values the user set and the engine may not have echoed yet; a slider shows these, never
-  // an older engine state, so it cannot jump back while being dragged.
+  let state = { on: false, status: "loading", voice: null, voices: [], mic: "", error: "" };
+  // The voice (id) and pitch (semitones) the user picked and the engine may not have echoed
+  // yet; the buttons and the slider show these, never an older engine state, so the slider
+  // cannot jump back while being dragged.
   const pending = {};
   let sendTimer = null;
   let ws = null;
@@ -71,36 +71,61 @@
     $("play-label").textContent = state.rendering ? "Converting…"
       : state.playing ? "Stop" : state.take_s ? `Play ${state.take_s}s` : "Play";
 
-    renderSliders();
+    renderVoice();
   }
 
-  function sliderText(key, v) {
-    return `+${v} semitones`;
+  function sliderText(v) {
+    return `${v > 0 ? "+" : ""}${v} semitones`;
   }
 
-  function renderSliders() {
-    if (!state.voice) return;
-    for (const key of SLIDERS) {
-      const v = key in pending ? pending[key] : state.voice[key];
-      if (document.activeElement !== $(key)) $(key).value = String(v);
-      $(`${key}-val`).textContent = sliderText(key, Number($(key).value));
+  function pickVoice(id) {
+    pending.id = id;
+    delete pending.semitones;
+    send({ cmd: "set_voice", voice: { id } });  // it comes back at the pitch it was left at
+    renderVoice();
+  }
+
+  function renderVoice() {
+    const voice = state.voice;
+    const now = voice && state.voices.find((v) => v.id === voice.id);
+    if (!now) return;  // the engine is still loading
+    const box = $("voices");
+    const ids = state.voices.map((v) => v.id).join();
+    if (box.dataset.ids !== ids) {
+      box.dataset.ids = ids;
+      box.hidden = state.voices.length < 2;
+      box.replaceChildren(...state.voices.map((v) => {
+        const b = document.createElement("button");
+        b.className = "listen t-label";
+        b.dataset.id = v.id;
+        b.textContent = v.name;
+        b.addEventListener("click", () => pickVoice(v.id));
+        return b;
+      }));
     }
+    const id = pending.id ?? voice.id;
+    for (const b of box.children) b.setAttribute("aria-pressed", String(b.dataset.id === id));
+    // The slider is the engine's voice; it follows once a newly picked one has loaded.
+    const slider = $("semitones");
+    slider.disabled = "id" in pending;
+    slider.min = now.min;
+    slider.max = now.max;
+    if (document.activeElement !== slider) slider.value = String(pending.semitones ?? voice.semitones);
+    $("semitones-val").textContent = sliderText(Number(slider.value));
   }
 
   function sendVoice() {
     clearTimeout(sendTimer);
     sendTimer = null;
-    send({ cmd: "set_voice", voice: { ...state.voice, ...pending } });
+    if ("semitones" in pending) send({ cmd: "set_voice", voice: { id: state.voice.id, semitones: pending.semitones } });
   }
 
-  for (const key of SLIDERS) {
-    $(key).addEventListener("input", () => {
-      pending[key] = Number($(key).value);
-      $(`${key}-val`).textContent = sliderText(key, pending[key]);
-      if (!sendTimer) sendTimer = setTimeout(sendVoice, 120);
-    });
-    $(key).addEventListener("change", sendVoice);
-  }
+  $("semitones").addEventListener("input", () => {
+    pending.semitones = Number($("semitones").value);
+    $("semitones-val").textContent = sliderText(pending.semitones);
+    if (!sendTimer) sendTimer = setTimeout(sendVoice, 120);
+  });
+  $("semitones").addEventListener("change", sendVoice);
 
   function renderLevel(msg) {
     const pct = Math.max(0, Math.min(100, ((msg.in_db + 60) / 60) * 100));
@@ -111,9 +136,8 @@
   function onMessage(msg) {
     if (msg.type === "state") {
       state = { ...state, ...msg };
-      for (const key of Object.keys(pending)) {
-        if (state.voice && Math.abs(state.voice[key] - pending[key]) < 1e-6) delete pending[key];
-      }
+      if (state.voice && pending.id === state.voice.id) delete pending.id;
+      if (state.voice && Math.abs(state.voice.semitones - pending.semitones) < 1e-6) delete pending.semitones;
       render();
     } else if (msg.type === "level") {
       if (state.on || state.listen) renderLevel(msg);
