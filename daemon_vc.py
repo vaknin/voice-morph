@@ -18,16 +18,14 @@ Commands (stdin):
   {"cmd": "get_state"}
   {"cmd": "set_on", "on": true}
   {"cmd": "set_listen", "on": true}   # hear the new voice on the speakers/headphones
-  {"cmd": "set_voice", "voice": {"id": "kurage", "semitones": 12.0}}  # either may be left out
+  {"cmd": "set_voice", "voice": {"semitones": 9.0}}
   {"cmd": "record", "on": true}       # record a take of your voice
   {"cmd": "play_take", "on": true}    # play the take in the current voice
   {"cmd": "quit"}
 
 Events (stdout):
   {"type": "state", "on": bool, "listen": bool, "status": "loading|off|starting|on|error",
-   "voice": {"id": str, "semitones": float, "keys": {id: semitones}},
-   "voices": [{"id": str, "name": str, "min": float, "max": float}],
-   "recording": bool, "take_s": float, "rendering": bool,
+   "voice": {"semitones": float}, "recording": bool, "take_s": float, "rendering": bool,
    "playing": bool, "mic": str, "virtual_mic": str, "all_apps": bool, "engine": str,
    "error": str}
   {"type": "level", "in_db": float, "out_db": float, "load": float, "underruns": int,
@@ -105,24 +103,21 @@ def run_hook(name: str) -> None:
         log(f"hook {name}: {exc}")
 
 
-def clamp_voice(raw: Any, voices: dict[str, Any], prev: dict[str, Any]) -> dict[str, Any]:
-    """The voice as the app keeps it: which of the engine's voices, and how many semitones
-    your pitch is moved ("keys" remembers that for every voice). Neither moves by itself.
-    Each voice has its own range, where it measured natural for an adult man's voice. raw
-    may name only a voice (it comes back at the pitch it was left at) or only a pitch."""
+# The voice is one number: how many semitones your pitch is raised. It never moves by
+# itself. The range is where the RVC voice model stays natural for an adult man's voice
+# (measured 8 Dec: best at +12, worse below +9 and above +15).
+DEFAULT_VOICE = {"semitones": 12.0}
+SEMITONES_RANGE = (9.0, 15.0)
+
+
+def clamp_voice(raw: Any) -> dict[str, float]:
     raw = raw if isinstance(raw, dict) else {}
-    vid = next(i for i in (raw.get("id"), prev.get("id"), next(iter(voices))) if i in voices)
-
-    def fit(i: str, st: Any) -> float:
-        v = voices[i]
-        ok = isinstance(st, (int, float)) and not isinstance(st, bool) and math.isfinite(st)
-        return min(v.hi, max(v.lo, round(float(st if ok else v.key) * 2) / 2))
-
-    keys = {i: fit(i, st) for src in (prev.get("keys"), raw.get("keys")) if isinstance(src, dict)
-            for i, st in src.items() if i in voices}
-    mine = raw.get("id", vid) == vid  # a pitch sent for a voice that is gone is not this one's
-    keys[vid] = fit(vid, raw.get("semitones", keys.get(vid)) if mine else keys.get(vid))
-    return {"id": vid, "semitones": keys[vid], "keys": keys}
+    lo, hi = SEMITONES_RANGE
+    try:
+        st = float(raw.get("semitones", DEFAULT_VOICE["semitones"]))
+    except (TypeError, ValueError):
+        st = DEFAULT_VOICE["semitones"]
+    return {"semitones": min(hi, max(lo, round(st * 2) / 2))}
 
 
 def _db(x: np.ndarray) -> float:
@@ -132,8 +127,7 @@ def _db(x: np.ndarray) -> float:
 
 class VoiceMorphDaemon:
     def __init__(self) -> None:
-        self.voice: dict[str, Any] = {}  # as asked for, until the engine's voices are known
-        self.voices: list[dict[str, Any]] = []
+        self.voice = dict(DEFAULT_VOICE)
         self.engine = None
         self.engine_name = "dsp"
         self.engine_lock = threading.Lock()
@@ -159,7 +153,7 @@ class VoiceMorphDaemon:
         self.take: list[np.ndarray] = []
         self.take_id = 0
         self.player = None
-        self.render_want: tuple[int, str, float] | None = None  # (take, voice, semitones) to convert
+        self.render_want: tuple[int, float] | None = None  # (take, semitones) to convert
         self.rendering = False
         self.render_hooked = False  # the session-start hook ran for a conversion
         self.render_wake = threading.Event()
@@ -178,7 +172,6 @@ class VoiceMorphDaemon:
             "listen": self.listen,
             "status": self.status,
             "voice": self.voice,
-            "voices": self.voices,
             "recording": self.recording,
             "take_s": round(sum(len(b) for b in self.take) / vm_audio.SR, 1),
             "rendering": self.rendering or self.render_want is not None,
@@ -199,7 +192,7 @@ class VoiceMorphDaemon:
                 import rvc_engine
 
                 if (rvc_engine.model_dir() / "hubert.onnx").exists():
-                    engine = rvc_engine.RVCEngine(voice=self.voice.get("id"))
+                    engine = rvc_engine.RVCEngine()
             except Exception as exc:
                 log(f"RVC engine unavailable, using DSP: {exc}")
             if engine is None:
@@ -214,7 +207,6 @@ class VoiceMorphDaemon:
             return
         with self.cmd_lock:
             self.engine = engine
-            self.voices = [{"id": i, "name": v.name, "min": v.lo, "max": v.hi} for i, v in engine.voices.items()]
             self.status = "off"
             self.set_voice(self.voice)
             self._apply()
@@ -222,21 +214,15 @@ class VoiceMorphDaemon:
 
     # -- commands --------------------------------------------------------------
 
-    def _push_voice(self, voice: dict[str, Any]) -> None:
-        if self.engine_name == "rvc":
-            # Loads a model file on a switch: outside engine_lock, so audio keeps flowing.
-            self.engine.set_voice(voice["id"])
+    def _push_voice(self, voice: dict[str, float]) -> None:
         with self.engine_lock:
             self.engine.set_key(voice["semitones"])
 
     def set_voice(self, raw: Any) -> None:
-        if self.engine is None:
-            self.voice = raw if isinstance(raw, dict) else {}
-            return
-        self.voice = clamp_voice(raw, self.engine.voices, self.voice)
+        self.voice = clamp_voice(raw)
         # While a take is being converted the engine is busy; the render loop applies the
         # voice itself, so a slider being dragged never waits for it.
-        if not self.rendering:
+        if self.engine is not None and not self.rendering:
             self._push_voice(self.voice)
         if self.player is not None or self.render_want is not None:
             self.play_take(True)  # hear the take again in the new voice
@@ -277,12 +263,12 @@ class VoiceMorphDaemon:
             emit({"type": "error", "message": "Turn off ON and Hear myself to play the take."})
             self.emit_state()
             return
-        self.render_want = (self.take_id, self.voice["id"], self.voice["semitones"])
+        self.render_want = (self.take_id, self.voice["semitones"])
         self.render_wake.set()
         self.emit_state()
 
     def _render_loop(self) -> None:
-        """Converts takes one at a time; a newer request (another voice or pitch) replaces a pending one."""
+        """Converts takes one at a time; a newer request (another pitch) replaces a pending one."""
         while True:
             self.render_wake.wait()
             self.render_wake.clear()
