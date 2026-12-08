@@ -141,6 +141,14 @@ def voice_target(voice: dict[str, float]) -> tuple[float, float]:
     return math.exp(log_f0), bs * (1 - g) + gs * g
 
 
+RVC_BOY, RVC_GIRL = "kurage", "amitaro"
+
+
+def rvc_voice(voice: dict[str, float]) -> str:
+    """The RVC voice model for the Boy/Girl slider; age and pitch only move the pitch."""
+    return RVC_GIRL if voice["girl"] >= 0.5 else RVC_BOY
+
+
 class NoiseGate:
     """Silences the output between words (room hiss), with a hold so word ends survive.
 
@@ -187,6 +195,7 @@ class VoiceMorphDaemon:
     def __init__(self) -> None:
         self.voice = dict(DEFAULT_VOICE)
         self.engine = None
+        self.engine_name = "dsp"
         self.engine_lock = threading.Lock()
         self.cmd_lock = threading.Lock()
 
@@ -234,14 +243,28 @@ class VoiceMorphDaemon:
             "mic": self.mic_desc,
             "virtual_mic": VIRTUAL_MIC_NAME,
             "all_apps": sys.platform != "win32",  # Linux moves apps that picked a mic by name
+            "engine": self.engine_name,
             "error": self.error,
         })
 
     def _load_engine(self) -> None:
         try:
-            from natural_vc import NaturalEngine
+            engine = None
+            try:
+                # RVC (a neural voice model) when its model files are installed; the DSP
+                # engine otherwise, or if RVC fails to load.
+                import rvc_engine
 
-            engine = NaturalEngine()
+                if (rvc_engine.model_dir() / "hubert.onnx").exists():
+                    engine = rvc_engine.RVCEngine(voice=rvc_voice(self.voice))
+            except Exception as exc:
+                log(f"RVC engine unavailable, using DSP: {exc}")
+            if engine is None:
+                from natural_vc import NaturalEngine
+
+                engine = NaturalEngine()
+            self.engine_name = "rvc" if hasattr(engine, "set_model") else "dsp"
+            log(f"engine: {self.engine_name}")
             try:
                 engine.seed_speaker_f0(float(json.loads(SPEAKER_FILE.read_text())["f0"]))
             except (OSError, ValueError, KeyError, TypeError):
@@ -262,6 +285,9 @@ class VoiceMorphDaemon:
     def set_voice(self, raw: Any) -> None:
         self.voice = clamp_voice(raw)
         if self.engine is not None:
+            if self.engine_name == "rvc":
+                # Loads a model file on a switch: outside engine_lock, so audio keeps flowing.
+                self.engine.set_model(rvc_voice(self.voice))
             with self.engine_lock:
                 self.engine.set_target(*voice_target(self.voice))
         self.emit_state()
