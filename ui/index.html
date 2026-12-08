@@ -31,37 +31,20 @@
         <svg class="listen-icon" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
         <span id="play-label">Play</span>
       </button>
-      <button class="listen t-label" id="bypass" aria-pressed="false" title="Compare with your real voice (B): only you hear it, never the virtual mic">
-        <span id="bypass-label">A/B: New voice</span>
-      </button>
     </div>
 
     <div class="meter" id="meter" aria-hidden="true"><div class="meter-fill" id="meter-fill"></div></div>
 
     <section class="voices">
-      <label class="slider">
-        <span class="slider-head"><span class="t-label">Age</span><span class="t-mono muted" id="age-val"></span></span>
-        <input type="range" id="age" min="12" max="16" step="0.5" />
-        <span class="slider-ends t-small muted"><span>12</span><span>16</span></span>
-      </label>
-      <label class="slider">
-        <span class="slider-head"><span class="t-label">Boy / Girl</span><span class="t-mono muted" id="girl-val"></span></span>
-        <input type="range" id="girl" min="0" max="1" step="0.05" />
-        <span class="slider-ends t-small muted"><span>Boy</span><span>Girl</span></span>
-      </label>
+      <div class="choice" role="group" aria-label="Voice">
+        <button class="listen t-label" id="boy" aria-pressed="true">Boy</button>
+        <button class="listen t-label" id="girl" aria-pressed="false">Girl</button>
+      </div>
       <label class="slider">
         <span class="slider-head"><span class="t-label">Pitch</span><span class="t-mono muted" id="pitch-val"></span></span>
-        <input type="range" id="pitch" min="-4" max="4" step="0.5" />
-        <span class="slider-ends t-small muted"><span>Lower</span><span>Higher</span></span>
+        <input type="range" id="pitch" min="-12" max="12" step="1" />
+        <span class="slider-ends t-small muted"><span>Older</span><span>Younger</span></span>
       </label>
-    </section>
-
-    <section class="presets">
-      <div class="preset-list" id="preset-list"></div>
-      <form class="preset-save" id="preset-save">
-        <input type="text" id="preset-name" maxlength="40" placeholder="Name these settings" />
-        <button class="listen t-label" type="submit">Save</button>
-      </form>
     </section>
 
     <p class="toast t-small hidden" id="toast" role="alert"></p>

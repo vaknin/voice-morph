@@ -5,8 +5,8 @@ Voice Morph engine daemon: one switch.
 OFF (the default): no virtual microphone is in use, nothing records the microphone, and
 the default microphone is whatever the user chose.
 
-ON: makes the virtual microphone the default, records the real microphone, shifts the
-voice's pitch and formants (natural_vc.py: the words, accent and intonation stay yours) and
+ON: makes the virtual microphone the default, records the real microphone, converts the
+voice (rvc_engine.py, or natural_vc.py's pitch and formant shift) and
 plays the result into the virtual microphone (see vm_audio.py for Linux/PipeWire and
 Windows/VB-Audio Virtual Cable). Turning OFF (or quitting, or losing the parent app) puts
 everything back.
@@ -18,13 +18,16 @@ Commands (stdin):
   {"cmd": "get_state"}
   {"cmd": "set_on", "on": true}
   {"cmd": "set_listen", "on": true}   # hear the new voice on the speakers/headphones
-  {"cmd": "set_voice", "voice": {"age": 14.0, "girl": 0.0, "pitch": 0.0}}
+  {"cmd": "set_voice", "voice": {"girl": 0, "pitch": 0.0}}
+  {"cmd": "record", "on": true}       # record a take of the new voice
+  {"cmd": "play_take", "on": true}
   {"cmd": "quit"}
 
 Events (stdout):
   {"type": "state", "on": bool, "listen": bool, "status": "loading|off|starting|on|error",
-   "voice": {"age": float, "girl": float, "pitch": float}, "mic": str, "virtual_mic": str,
-   "all_apps": bool, "error": str}
+   "voice": {"girl": 0|1, "pitch": float}, "recording": bool, "take_s": float,
+   "playing": bool, "mic": str, "virtual_mic": str, "all_apps": bool, "engine": str,
+   "error": str}
   {"type": "level", "in_db": float, "out_db": float, "load": float, "underruns": int,
    "buffer_ms": int}
   {"type": "error", "message": str}
@@ -58,7 +61,6 @@ import numpy as np  # noqa: E402
 
 import vm_audio  # noqa: E402
 
-GATE_DB = -50.0
 VIRTUAL_MIC_NAME = "CABLE Output" if sys.platform == "win32" else "Voice Morph Microphone"
 # The speaker's measured median pitch, so the first words after a restart are already
 # shifted right (measuring takes a few seconds of speech).
@@ -66,28 +68,11 @@ SPEAKER_FILE = (
     Path(os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     / "voicemorph" / "speaker.json"
 )
-PRESETS_FILE = SPEAKER_FILE.with_name("presets.json")
 TAKE_MAX_S = 60
 # Optional hooks: executables run when the microphone starts and stops being used (ON, Hear
 # myself or Record), e.g. to pause heavy background jobs, since the voice model needs the CPU.
 # "session-stop" also runs at start-up, in case the last run was killed while in use.
 HOOK_DIR = SPEAKER_FILE.parent / "hooks"
-
-
-def load_presets() -> list[dict[str, Any]]:
-    try:
-        raw = json.loads(PRESETS_FILE.read_text(encoding="utf-8"))
-        return [{"name": str(p["name"]), "voice": clamp_voice(p["voice"])} for p in raw]
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
-
-
-def save_presets(presets: list[dict[str, Any]]) -> None:
-    try:
-        PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        PRESETS_FILE.write_text(json.dumps(presets, ensure_ascii=False), encoding="utf-8")
-    except OSError as exc:
-        log(f"save presets: {exc}")
 
 
 _EMIT_LOCK = threading.Lock()
@@ -120,87 +105,36 @@ def run_hook(name: str) -> None:
         log(f"hook {name}: {exc}")
 
 
-# The sliders. Age 12-16 and Boy-Girl pick a target pitch and formant scale between six real
-# teen voices: median pitch of one speaker each in Samromur Children (CC BY 4.0), formant
-# scale relative to an adult man. Interpolated along age, then between boy and girl (pitch
-# in log space). Pitch moves the target by semitones on top.
-TARGETS = {  # (gender, age): (median pitch Hz, formant scale)
-    ("boy", 12): (269.0, 1.15), ("boy", 14): (132.0, 1.10), ("boy", 16): (115.0, 1.05),
-    ("girl", 12): (239.0, 1.20), ("girl", 14): (246.0, 1.18), ("girl", 16): (254.0, 1.15),
-}
-DEFAULT_VOICE = {"age": 14.0, "girl": 0.0, "pitch": 0.0}
-VOICE_RANGES = {"age": (12.0, 16.0), "girl": (0.0, 1.0), "pitch": (-4.0, 4.0)}
+# The voice: Boy or Girl picks the voice model (RVC) and its target pitch, the median pitch
+# of a 14-year-old in Samromur Children (CC BY 4.0); Pitch moves it by semitones. Your own
+# pitch is measured live, so the shift is the same whoever speaks. The formant scale is
+# only used by the DSP engine.
+TARGETS = {"boy": (132.0, 1.10), "girl": (246.0, 1.18)}  # (median pitch Hz, formant scale)
+DEFAULT_VOICE = {"girl": 0, "pitch": 0.0}
+PITCH_RANGE = 12.0  # semitones either way
 
 
-def clamp_voice(raw: Any) -> dict[str, float]:
+def clamp_voice(raw: Any) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
-    out = {}
-    for key, (lo, hi) in VOICE_RANGES.items():
-        try:
-            out[key] = min(hi, max(lo, float(raw.get(key, DEFAULT_VOICE[key]))))
-        except (TypeError, ValueError):
-            out[key] = DEFAULT_VOICE[key]
-    return out
+    try:
+        girl = 1 if float(raw.get("girl", 0)) >= 0.5 else 0
+    except (TypeError, ValueError):
+        girl = 0
+    try:
+        pitch = min(PITCH_RANGE, max(-PITCH_RANGE, float(raw.get("pitch", 0.0))))
+    except (TypeError, ValueError):
+        pitch = 0.0
+    return {"girl": girl, "pitch": pitch}
 
 
-def voice_target(voice: dict[str, float]) -> tuple[float, float]:
-    """(target median pitch in Hz, formant scale) for the slider values."""
-    def along_age(gender: str) -> tuple[float, float]:
-        age = voice["age"]
-        lo = 12 if age <= 14 else 14
-        t = (age - lo) / 2.0
-        (f_lo, s_lo), (f_hi, s_hi) = TARGETS[(gender, lo)], TARGETS[(gender, lo + 2)]
-        return math.log(f_lo) * (1 - t) + math.log(f_hi) * t, s_lo * (1 - t) + s_hi * t
-
-    (bf, bs), (gf, gs) = along_age("boy"), along_age("girl")
-    g = voice["girl"]
-    log_f0 = bf * (1 - g) + gf * g + voice["pitch"] / 12.0 * math.log(2.0)
-    return math.exp(log_f0), bs * (1 - g) + gs * g
+def voice_target(voice: dict[str, Any]) -> tuple[float, float]:
+    """(target median pitch in Hz, formant scale)."""
+    f0, formant = TARGETS["girl" if voice["girl"] else "boy"]
+    return f0 * 2.0 ** (voice["pitch"] / 12.0), formant
 
 
-RVC_BOY, RVC_GIRL = "kurage", "amitaro"
-
-
-def rvc_voice(voice: dict[str, float]) -> str:
-    """The RVC voice model for the Boy/Girl slider; age and pitch only move the pitch."""
-    return RVC_GIRL if voice["girl"] >= 0.5 else RVC_BOY
-
-
-class NoiseGate:
-    """Silences the output between words (room hiss), with a hold so word ends survive.
-
-    Opens at GATE_DB or 8 dB above the microphone's own noise floor, whichever is higher:
-    USB microphones often hiss louder than -50 dBFS. The floor follows the quietest blocks
-    at once and rises only ~1.3 dB/s, so the pauses between words keep it down."""
-
-    HOLD_S = 0.3
-    RAMP = 160  # 10 ms
-    ABOVE_FLOOR = 10.0 ** (8.0 / 20.0)
-    FLOOR_RISE = 1.003  # per 20 ms block
-
-    def __init__(self, threshold_db: float) -> None:
-        self.base = 10.0 ** (threshold_db / 20.0)
-        self.floor = self.base / self.ABOVE_FLOOR
-        self.hold = 0
-        self.gain = 0.0
-
-    def apply(self, x: np.ndarray) -> np.ndarray:
-        if len(x) == 0:
-            return x
-        rms = float(np.sqrt(np.mean(x * x)))
-        self.floor = min(rms, self.floor * self.FLOOR_RISE) if rms > 1e-6 else self.floor
-        if rms >= max(self.base, self.floor * self.ABOVE_FLOOR):
-            self.hold = int(self.HOLD_S * vm_audio.SR)
-        else:
-            self.hold = max(0, self.hold - len(x))
-        target = 1.0 if self.hold > 0 else 0.0
-        if target == self.gain:
-            return x if target else np.zeros_like(x)
-        n = min(len(x), self.RAMP)
-        g = np.full(len(x), target, dtype=np.float32)
-        g[:n] = np.linspace(self.gain, target, n, dtype=np.float32)
-        self.gain = target
-        return x * g
+def rvc_voice(voice: dict[str, Any]) -> str:
+    return "amitaro" if voice["girl"] else "kurage"
 
 
 def _db(x: np.ndarray) -> float:
@@ -230,14 +164,10 @@ class VoiceMorphDaemon:
         self.session_stop = threading.Event()
         self.stop_event = threading.Event()
 
-        # A/B and takes. "bypass" plays your real voice instead of the changed one, but only
-        # to you (Hear myself, take playback); the virtual mic always gets the changed voice.
-        self.bypass = False
+        # A take: the new voice recorded, to play back to yourself.
         self.recording = False
-        self.take_changed: list[np.ndarray] = []
-        self.take_original: list[np.ndarray] = []
+        self.take: list[np.ndarray] = []
         self.player = None
-        self.presets = load_presets()
 
         vm_audio.raise_priority()
         # A previous run may have been killed while ON: start from a clean OFF.
@@ -253,11 +183,9 @@ class VoiceMorphDaemon:
             "listen": self.listen,
             "status": self.status,
             "voice": self.voice,
-            "bypass": self.bypass,
             "recording": self.recording,
-            "take_s": round(sum(len(b) for b in self.take_changed) / vm_audio.OUT_SR, 1),
+            "take_s": round(sum(len(b) for b in self.take) / vm_audio.OUT_SR, 1),
             "playing": self.player is not None and self.player.active(),
-            "presets": self.presets,
             "mic": self.mic_desc,
             "virtual_mic": VIRTUAL_MIC_NAME,
             "all_apps": sys.platform != "win32",  # Linux moves apps that picked a mic by name
@@ -318,17 +246,10 @@ class VoiceMorphDaemon:
         self.want_listen = on
         self._apply()
 
-    def set_bypass(self, on: bool) -> None:
-        self.bypass = on
-        if self.player is not None and self.player.active():
-            self.play_take(True)  # restart the take in the other version
-        else:
-            self.emit_state()
-
     def record(self, on: bool) -> None:
         if on:
             self.play_take(False)
-            self.take_changed, self.take_original = [], []
+            self.take = []
         self.recording = on
         self._apply()
 
@@ -336,31 +257,17 @@ class VoiceMorphDaemon:
         if self.player is not None:
             self.player.stop()
             self.player = None
-        if on and self.take_changed:
+        if on and self.take:
             if self.recording:
                 self.recording = False
                 self._apply()
-            take = np.concatenate(self.take_original if self.bypass else self.take_changed)
-            self.player = vm_audio.play(take, on_done=self._take_done)
+            self.player = vm_audio.play(np.concatenate(self.take), on_done=self._take_done)
         self.emit_state()
 
     def _take_done(self) -> None:
         """A take finished playing, or recording filled up: update capture and the UI."""
         with self.cmd_lock:
             self._apply()
-
-    def save_preset(self, name: str) -> None:
-        name = name.strip()[:40]
-        if not name:
-            return
-        self.presets = [p for p in self.presets if p["name"] != name] + [{"name": name, "voice": dict(self.voice)}]
-        save_presets(self.presets)
-        self.emit_state()
-
-    def delete_preset(self, name: str) -> None:
-        self.presets = [p for p in self.presets if p["name"] != name]
-        save_presets(self.presets)
-        self.emit_state()
 
     def _apply(self) -> None:
         """Bring the audio in line with want_on (virtual mic) and want_listen (monitor).
@@ -436,15 +343,12 @@ class VoiceMorphDaemon:
     def _process_loop(self, blocks: queue.Queue, session) -> None:
         from scipy.signal import lfilter
 
-        # The RVC engine gates its own input between words and renders at OUT_SR; the DSP
-        # engine's 16 kHz output needs the noise gate and upsampling.
+        # The RVC engine renders at OUT_SR; the DSP engine's 16 kHz output is upsampled.
         dsp = self.engine.OUT_SR != vm_audio.OUT_SR
-        gate = NoiseGate(GATE_DB)
         up_out = vm_audio.Upsampler()
-        up_dry = vm_audio.Upsampler()  # your own voice, for A/B and takes
         # DC blocker (one-pole high-pass, ~13 Hz). Laptop microphones can carry a DC offset
         # (this laptop's: -35 dBFS over a -63 dBFS noise floor) that would bias the pitch
-        # analysis and hold the noise gate open.
+        # analysis.
         dc_b = np.array([1.0, -1.0])
         dc_a = np.array([1.0, -0.995])
         dc_zi = np.zeros(1)
@@ -465,18 +369,16 @@ class VoiceMorphDaemon:
                 out = self.engine.process_chunk(samples)
             load = 0.8 * load + 0.2 * ((time.perf_counter() - t0) * 1000.0 / block_ms)
             if dsp and len(out):
-                out = up_out.process(gate.apply(out))
+                out = up_out.process(out)
             out = np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
-            dry = up_dry.process(samples)
             if session.virtual_mic:
                 session.output.push(out)
             monitor = self.monitor
             if monitor is not None:
-                monitor.output.push(dry if self.bypass else out)
+                monitor.output.push(out)
             if self.recording:
-                self.take_changed.append(out)
-                self.take_original.append(dry)
-                if len(self.take_original) * vm_audio.BLOCK >= TAKE_MAX_S * vm_audio.SR:
+                self.take.append(out)
+                if len(self.take) * vm_audio.BLOCK >= TAKE_MAX_S * vm_audio.SR:
                     self.recording = False  # full: stop and let the UI know
                     threading.Thread(target=self._take_done, daemon=True).start()
             now = time.monotonic()
@@ -515,16 +417,10 @@ class VoiceMorphDaemon:
                         self.set_listen(bool(msg.get("on")))
                     elif cmd == "set_voice":
                         self.set_voice(msg.get("voice"))
-                    elif cmd == "set_bypass":
-                        self.set_bypass(bool(msg.get("on")))
                     elif cmd == "record":
                         self.record(bool(msg.get("on")))
                     elif cmd == "play_take":
                         self.play_take(bool(msg.get("on")))
-                    elif cmd == "save_preset":
-                        self.save_preset(str(msg.get("name", "")))
-                    elif cmd == "delete_preset":
-                        self.delete_preset(str(msg.get("name", "")))
                 except Exception as exc:
                     log(f"{cmd} failed: {exc}")
                     emit({"type": "error", "message": str(exc)})

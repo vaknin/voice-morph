@@ -1,11 +1,12 @@
 # Voice Morph
 
 A real-time voice changer with one ON/OFF button. It makes your voice sound like a teenage
-boy or girl by changing only its **pitch and formants**: your words, accent and intonation
-stay exactly yours. Works in Zoom, Meet, Discord, browsers and any other app that uses a
-microphone. Delay is about 0.15 s, and it runs on any ordinary CPU.
+boy or girl; your words, accent and intonation stay yours. Works in Zoom, Meet, Discord,
+browsers and any other app that uses a microphone.
 
-- **Age** (12–16) and **Boy / Girl** pick the target voice; **Pitch** fine-tunes it.
+- **Boy / Girl** picks the voice; **Pitch** moves it up (younger) or down (older).
+- **Hear myself** plays the new voice to your headphones; **Record** and **Play** let you
+  check a take.
 - **ON** creates a virtual microphone and makes it the default; **OFF** puts everything back.
 
 ## Windows (64-bit)
@@ -37,10 +38,11 @@ Two engines; the app picks RVC when its model files are installed, else the DSP 
 
 **RVC** (`rvc_engine.py`, Linux for now): a neural voice model re-voices your speech, keeping
 your words, accent and pitch contour ([RVC v2](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI)
-run as ONNX on the CPU, streamed like RVC's realtime GUI: 0.25 s blocks with 1 s of context,
-SOLA joins, 48 kHz output). Delay is about 1 s, and it needs most of an 8-core CPU. Its model
-files go in `~/.local/share/voicemorph/rvc/` and are not distributed here: the public teen
-voice models it was tested with do not allow redistribution.
+run as ONNX models through OpenVINO on the CPU, streamed like RVC's realtime GUI: 0.5 s blocks
+with 1 s of context, SOLA joins, 48 kHz output). Nothing is gated: sounds the model cannot
+voice (laughs, coughs, breaths) pass through as they are. Delay is about 1 s, and it needs
+most of an 8-core CPU. Its model files go in `~/.local/share/voicemorph/rvc/` and are not
+distributed here: the public teen voice models it was tested with do not allow redistribution.
 
 **DSP** (`natural_vc.py`): streams your microphone in 20 ms blocks through
 [Rubber Band](https://breakfastquay.com/rubberband/) (R3 engine, real-time mode, via

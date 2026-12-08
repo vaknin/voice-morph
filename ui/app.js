@@ -1,7 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   let state = { on: false, status: "loading", voice: null, mic: "", error: "" };
-  const SLIDERS = ["age", "girl", "pitch"];
+  const SLIDERS = ["pitch"];
   // Values the user set and the engine may not have echoed yet; a slider shows these, never
   // an older engine state, so it cannot jump back while being dragged.
   const pending = {};
@@ -69,42 +69,15 @@
     play.disabled = !ready || !state.take_s || state.recording;
     play.setAttribute("aria-pressed", String(!!state.playing));
     $("play-label").textContent = state.playing ? "Stop" : state.take_s ? `Play ${state.take_s}s` : "Play";
-    $("bypass").setAttribute("aria-pressed", String(!!state.bypass));
-    $("bypass-label").textContent = state.bypass ? "A/B: Real voice" : "A/B: New voice";
-    renderPresets();
+    const girl = !!(state.voice && state.voice.girl);
+    $("boy").setAttribute("aria-pressed", String(!girl));
+    $("girl").setAttribute("aria-pressed", String(girl));
 
     renderSliders();
   }
 
-  function renderPresets() {
-    const list = $("preset-list");
-    const names = (state.presets || []).map((p) => p.name).join("\n");
-    if (list.dataset.names === names) return;
-    list.dataset.names = names;
-    list.replaceChildren(...(state.presets || []).map((p) => {
-      const chip = document.createElement("span");
-      chip.className = "preset t-small";
-      const use = document.createElement("button");
-      use.textContent = p.name;
-      use.title = "Use these settings";
-      use.addEventListener("click", () => {
-        Object.assign(pending, p.voice);
-        sendVoice();
-        renderSliders();
-      });
-      const del = document.createElement("button");
-      del.textContent = "×";
-      del.title = `Delete "${p.name}"`;
-      del.addEventListener("click", () => send({ cmd: "delete_preset", name: p.name }));
-      chip.append(use, del);
-      return chip;
-    }));
-  }
-
   function sliderText(key, v) {
-    if (key === "age") return Number.isInteger(v) ? `${v}` : v.toFixed(1);
-    if (key === "girl") return v <= 0.02 ? "Boy" : v >= 0.98 ? "Girl" : `${Math.round(v * 100)}% girl`;
-    return v === 0 ? "0" : `${v > 0 ? "+" : ""}${v.toFixed(1)} st`;
+    return v === 0 ? "teen" : `${v > 0 ? "+" : ""}${v} semitones`;
   }
 
   function renderSliders() {
@@ -173,18 +146,15 @@
   const record = () => {
     if (state.status !== "loading") send({ cmd: "record", on: !state.recording });
   };
-  const bypass = () => send({ cmd: "set_bypass", on: !state.bypass });
   $("record").addEventListener("click", record);
   $("play").addEventListener("click", () => send({ cmd: "play_take", on: !state.playing }));
-  $("bypass").addEventListener("click", bypass);
-  $("preset-save").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const name = $("preset-name").value.trim();
-    if (!name) return;
-    if (sendTimer) sendVoice();
-    send({ cmd: "save_preset", name });
-    $("preset-name").value = "";
-  });
+  for (const [id, girl] of [["boy", 0], ["girl", 1]]) {
+    $(id).addEventListener("click", () => {
+      pending.girl = girl;
+      sendVoice();
+      render();
+    });
+  }
   document.addEventListener("keydown", (e) => {
     if (e.target !== document.body) return;
     if (e.key === " ") {
@@ -192,8 +162,6 @@
       toggle();
     } else if (e.key === "r" || e.key === "R") {
       record();
-    } else if (e.key === "b" || e.key === "B") {
-      bypass();
     }
   });
 

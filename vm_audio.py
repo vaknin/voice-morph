@@ -85,19 +85,24 @@ def put_dropping_oldest(blocks: queue.Queue, item: Any) -> None:
 # machine's load, so audio is queued and released at a steady
 # real-time rate. What matters for delay is the queue's *lowest* level: it only has to stay
 # above zero. Like a VoIP jitter buffer (WebRTC NetEQ), the buffer keeps a safety margin
-# for that lowest level, grows it after each underrun and shrinks it after clean stretches;
-# whenever the lowest level over a window sat above the margin, the surplus is cut out of
-# the next gated silence, so the delay settles at the minimum this machine allows.
+# for that lowest level and grows it after each underrun. An engine delivering in bursts
+# (RVC: a block at a time) has a compute time that varies with the burst's size, so the
+# margin is at least a quarter of the largest burst. Playback (re)starts a margin's time
+# after audio arrives, so a bursty engine is not held back a whole extra burst; silence
+# arriving before that is dropped (it would start the clock early). Whenever the lowest
+# level over a window sat above the margin, the surplus is cut out of the next quiet
+# stretch, so the delay settles at the minimum this machine allows. The margin never
+# shrinks back: an underrun is lost sound, which matters more than its few tens of
+# milliseconds of delay.
 
 SAFETY_START = int(0.04 * OUT_SR)
-SAFETY_MIN = int(0.02 * OUT_SR)
 SAFETY_TOP = int(0.30 * OUT_SR)
 SAFETY_GROW = int(0.04 * OUT_SR)
-SAFETY_SHRINK = int(0.01 * OUT_SR)
-SHRINK_AFTER = 10 * OUT_SR       # samples played without an underrun
-PRIME_EXTRA = int(0.02 * OUT_SR)  # restart playback at margin + one block
+BURST_SHARE = 4                  # margin >= largest push / BURST_SHARE
 WINDOW = 3 * OUT_SR              # samples per lowest-level window
 TRIM_MIN = int(0.01 * OUT_SR)    # surplus worth cutting
+TRIM_FRAME = int(0.01 * OUT_SR)  # surplus is cut in 10 ms frames ...
+QUIET = 10.0 ** (-50.0 / 20.0)   # ... whose peak is below -50 dBFS
 JITTER_MAX = int(1.0 * OUT_SR)   # hard cap: drop the oldest audio past this backlog
 
 
@@ -108,14 +113,10 @@ class JitterBuffer:
         self._count = 0
         self._primed = False
         self._safety = SAFETY_START
-        self._clean = 0
+        self._waited = 0  # samples played as silence since audio arrived, while (re)buffering
         self._window = 0
         self._window_min = JITTER_MAX
         self._surplus = 0
-        # The largest push so far. An engine that delivers in bursts (RVC: 250 ms at a time)
-        # must have a whole burst queued on top of the margin when playback (re)starts, or
-        # the queue runs dry just before each next burst.
-        self._burst = PRIME_EXTRA
         self._fade = np.linspace(1.0, 0.0, 64, dtype=np.float32)
         self._lock = threading.Lock()
         self.underruns = 0
@@ -128,12 +129,12 @@ class JitterBuffer:
     def push(self, samples: np.ndarray) -> None:
         size = len(self._ring)
         with self._lock:
-            if self._surplus and not samples.any():
-                cut = min(self._surplus, len(samples))  # gated silence: drop it unheard
-                self._surplus -= cut
-                samples = samples[cut:]
+            if not self._primed and not samples.any():
+                return
+            self._safety = max(self._safety, min(SAFETY_TOP, len(samples) // BURST_SHARE))
+            if self._surplus:
+                samples = self._trim(samples)
             n = len(samples)
-            self._burst = max(self._burst, n)
             overflow = self._count + n - JITTER_MAX
             if overflow > 0:
                 self._read = (self._read + overflow) % size
@@ -144,13 +145,27 @@ class JitterBuffer:
             self._ring[: n - first] = samples[first:]
             self._count += n
 
+    def _trim(self, samples: np.ndarray) -> np.ndarray:
+        """Drop up to the surplus from the quiet 10 ms frames of samples."""
+        n = len(samples) // TRIM_FRAME
+        quiet = np.abs(samples[: n * TRIM_FRAME]).reshape(n, TRIM_FRAME).max(1) < QUIET
+        drop = np.flatnonzero(quiet)[: self._surplus // TRIM_FRAME]
+        if not len(drop):
+            return samples
+        self._surplus = max(0, self._surplus - len(drop) * TRIM_FRAME)
+        keep = np.ones(len(samples), dtype=bool)
+        keep[(drop[:, None] * TRIM_FRAME + np.arange(TRIM_FRAME)).ravel()] = False
+        return samples[keep]
+
     def pull(self, out: np.ndarray) -> None:
         """Fill `out` with the next samples, or silence while (re)buffering."""
         n = len(out)
         size = len(self._ring)
         with self._lock:
             if not self._primed:
-                if self._count < self._safety + self._burst:
+                if self._count:
+                    self._waited += n
+                if self._waited < self._safety:
                     out[:] = 0.0
                     return
                 self._primed = True
@@ -168,7 +183,7 @@ class JitterBuffer:
                 out[take:] = 0.0
                 self._primed = False
                 self._safety = min(SAFETY_TOP, self._safety + SAFETY_GROW)
-                self._clean = self._window = self._surplus = 0
+                self._waited = self._window = self._surplus = 0
                 self._window_min = JITTER_MAX
                 self.underruns += 1
                 return
@@ -179,10 +194,6 @@ class JitterBuffer:
                 self._surplus = excess if excess >= TRIM_MIN else 0
                 self._window = 0
                 self._window_min = JITTER_MAX
-            self._clean += n
-            if self._clean >= SHRINK_AFTER and self._safety > SAFETY_MIN:
-                self._safety = max(SAFETY_MIN, self._safety - SAFETY_SHRINK)
-                self._clean = 0
 
 
 # ---------------------------------------------------------------------------
