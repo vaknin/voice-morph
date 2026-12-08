@@ -33,7 +33,16 @@ microphone gets the new voice; the "Voice Morph Microphone" exists only while ON
 
 ## How it works
 
-`natural_vc.py` streams your microphone in 20 ms blocks through
+Two engines; the app picks RVC when its model files are installed, else the DSP engine.
+
+**RVC** (`rvc_engine.py`, Linux for now): a neural voice model re-voices your speech, keeping
+your words, accent and pitch contour ([RVC v2](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI)
+run as ONNX on the CPU, streamed like RVC's realtime GUI: 0.25 s blocks with 1 s of context,
+SOLA joins, 48 kHz output). Delay is about 1 s, and it needs most of an 8-core CPU. Its model
+files go in `~/.local/share/voicemorph/rvc/` and are not distributed here: the public teen
+voice models it was tested with do not allow redistribution.
+
+**DSP** (`natural_vc.py`): streams your microphone in 20 ms blocks through
 [Rubber Band](https://breakfastquay.com/rubberband/) (R3 engine, real-time mode, via
 [pylibrb](https://github.com/pawel-glomski/pylibrb)), which shifts the pitch (keeping the
 shape of your intonation) and scales the formants. The shift is the target pitch over your
@@ -42,6 +51,10 @@ own median pitch, measured live with WORLD's DIO tracker
 pitches come from real 12–16-year-old speakers in
 [Samrómur Children](https://huggingface.co/datasets/language-and-voice-lab/samromur_children)
 (CC BY 4.0). The app is Rust (tao/wry) around a small Python engine (`daemon_vc.py`).
+
+Optional hooks: executables `~/.config/voicemorph/hooks/session-start` and `session-stop`
+run when Voice Morph starts and stops using the microphone (ON, Hear myself or Record), for
+example to pause heavy background jobs while the voice model needs the CPU.
 
 ## License
 

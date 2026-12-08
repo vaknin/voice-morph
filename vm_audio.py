@@ -28,8 +28,33 @@ from typing import Any
 
 import numpy as np
 
-SR = 16000
-BLOCK = 320  # 20 ms, the engine's input step
+SR = 16000      # microphone capture: what the voice engines analyse
+BLOCK = 320     # 20 ms, the engine's input step
+# Everything played (virtual mic, Hear myself, takes) runs at 48 kHz: the RVC voice model
+# renders up to 20 kHz, and 16 kHz output would cut it at 8 kHz, which sounds like a phone
+# and dulls "s"/"sh".
+OUT_SR = 48000
+UP = OUT_SR // SR
+
+
+class Upsampler:
+    """Streaming 16 kHz -> OUT_SR: zero-stuffing and a windowed-sinc low-pass at 7.6 kHz
+    (1.5 ms delay). For the DSP engine's output and the dry voice (A/B, takes)."""
+
+    def __init__(self) -> None:
+        from scipy.signal import firwin
+
+        self._h = firwin(48 * UP, 7600, fs=OUT_SR) * UP
+        self._zi = np.zeros(len(self._h) - 1)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        from scipy.signal import lfilter
+
+        z = np.zeros(len(x) * UP)
+        z[::UP] = x
+        y, self._zi = lfilter(self._h, 1.0, z, zi=self._zi)
+        return y.astype(np.float32)
+
 
 _STATE_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
 PREV_SOURCE_FILE = _STATE_DIR / "voicemorph.prev-source"
@@ -64,16 +89,16 @@ def put_dropping_oldest(blocks: queue.Queue, item: Any) -> None:
 # whenever the lowest level over a window sat above the margin, the surplus is cut out of
 # the next gated silence, so the delay settles at the minimum this machine allows.
 
-SAFETY_START = int(0.04 * SR)
-SAFETY_MIN = int(0.02 * SR)
-SAFETY_TOP = int(0.30 * SR)
-SAFETY_GROW = int(0.04 * SR)
-SAFETY_SHRINK = int(0.01 * SR)
-SHRINK_AFTER = 10 * SR       # samples played without an underrun
-PRIME_EXTRA = int(0.02 * SR)  # restart playback at margin + one block
-WINDOW = 3 * SR              # samples per lowest-level window
-TRIM_MIN = int(0.01 * SR)    # surplus worth cutting
-JITTER_MAX = int(1.0 * SR)   # hard cap: drop the oldest audio past this backlog
+SAFETY_START = int(0.04 * OUT_SR)
+SAFETY_MIN = int(0.02 * OUT_SR)
+SAFETY_TOP = int(0.30 * OUT_SR)
+SAFETY_GROW = int(0.04 * OUT_SR)
+SAFETY_SHRINK = int(0.01 * OUT_SR)
+SHRINK_AFTER = 10 * OUT_SR       # samples played without an underrun
+PRIME_EXTRA = int(0.02 * OUT_SR)  # restart playback at margin + one block
+WINDOW = 3 * OUT_SR              # samples per lowest-level window
+TRIM_MIN = int(0.01 * OUT_SR)    # surplus worth cutting
+JITTER_MAX = int(1.0 * OUT_SR)   # hard cap: drop the oldest audio past this backlog
 
 
 class JitterBuffer:
@@ -87,6 +112,10 @@ class JitterBuffer:
         self._window = 0
         self._window_min = JITTER_MAX
         self._surplus = 0
+        # The largest push so far. An engine that delivers in bursts (RVC: 250 ms at a time)
+        # must have a whole burst queued on top of the margin when playback (re)starts, or
+        # the queue runs dry just before each next burst.
+        self._burst = PRIME_EXTRA
         self._fade = np.linspace(1.0, 0.0, 64, dtype=np.float32)
         self._lock = threading.Lock()
         self.underruns = 0
@@ -94,7 +123,7 @@ class JitterBuffer:
     @property
     def target_ms(self) -> int:
         """The safety margin, in ms."""
-        return self._safety * 1000 // SR
+        return self._safety * 1000 // OUT_SR
 
     def push(self, samples: np.ndarray) -> None:
         size = len(self._ring)
@@ -104,6 +133,7 @@ class JitterBuffer:
                 self._surplus -= cut
                 samples = samples[cut:]
             n = len(samples)
+            self._burst = max(self._burst, n)
             overflow = self._count + n - JITTER_MAX
             if overflow > 0:
                 self._read = (self._read + overflow) % size
@@ -120,7 +150,7 @@ class JitterBuffer:
         size = len(self._ring)
         with self._lock:
             if not self._primed:
-                if self._count < self._safety + PRIME_EXTRA:
+                if self._count < self._safety + self._burst:
                     out[:] = 0.0
                     return
                 self._primed = True
@@ -236,7 +266,7 @@ def _create_virtual_mic() -> None:
     if VIRTUAL_SOURCE not in _source_names():
         pactl(
             "load-module", "module-null-sink", "media.class=Audio/Source/Virtual",
-            f"sink_name={VIRTUAL_SOURCE}", f"rate={SR}", "channels=1", "channel_map=mono",
+            f"sink_name={VIRTUAL_SOURCE}", f"rate={OUT_SR}", "channels=1", "channel_map=mono",
             f'sink_properties="device.description=\\"{VIRTUAL_SOURCE_DESC}\\""',
         )
 
@@ -301,14 +331,14 @@ def _restore_recordings(moved: dict[int, str]) -> None:
 # pw-cat reads its stdin only as fast as its stream plays, so keeping just ~20 ms queued in
 # the pipe makes PipeWire's clock pace the output; a clock of our own drifts from it and
 # leaves whatever pw-cat did not take at start-up as extra delay.
-PIPE_FILL = int(0.02 * SR) * 4  # bytes
+PIPE_FILL = int(0.02 * OUT_SR) * 4  # bytes
 WRITE_PERIOD = 0.005
 
 
 def _pw_cat(props: str) -> subprocess.Popen:
     return subprocess.Popen(
         [
-            "pw-cat", "--playback", "--raw", f"--rate={SR}", "--channels=1", "--format=f32",
+            "pw-cat", "--playback", "--raw", f"--rate={OUT_SR}", "--channels=1", "--format=f32",
             "--latency=30ms", "-P", f"{{ application.name = VoiceMorph {props} }}", "-",
         ],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -322,11 +352,11 @@ def _feed(player: subprocess.Popen, source: JitterBuffer, stop: threading.Event)
 
     fd = player.stdin.fileno()
     queued = array.array("i", [0])
-    buf = np.zeros(SR, dtype=np.float32)
+    buf = np.zeros(OUT_SR, dtype=np.float32)
     while not stop.wait(WRITE_PERIOD):
         fcntl.ioctl(fd, termios.FIONREAD, queued)
         need = (PIPE_FILL - queued[0]) // 4
-        if need < 80:
+        if need < 240:
             continue
         chunk = buf[:need]
         source.pull(chunk)
@@ -500,8 +530,8 @@ class WindowsSession:
             ]
             if virtual_mic:
                 self._streams.append(sd.OutputStream(
-                    device=cable["index"], samplerate=SR, channels=1, dtype="float32",
-                    blocksize=320, latency="low", callback=on_output, extra_settings=wasapi,
+                    device=cable["index"], samplerate=OUT_SR, channels=1, dtype="float32",
+                    blocksize=960, latency="low", callback=on_output, extra_settings=wasapi,
                 ))
             for s in self._streams:
                 s.start()
@@ -537,8 +567,8 @@ class WindowsMonitor:
         # WASAPI's own default output (PortAudio's overall default may be an MME device).
         api, _ = _wasapi_devices(sd)
         self._stream = sd.OutputStream(
-            device=sd.query_hostapis(api)["default_output_device"], samplerate=SR, channels=1,
-            dtype="float32", blocksize=320, latency="low", callback=on_output,
+            device=sd.query_hostapis(api)["default_output_device"], samplerate=OUT_SR, channels=1,
+            dtype="float32", blocksize=960, latency="low", callback=on_output,
             extra_settings=sd.WasapiSettings(auto_convert=True),
         )
         self._stream.start()
@@ -574,7 +604,7 @@ class Player:
             if sys.platform == "win32":
                 import sounddevice as sd
 
-                sd.play(samples, SR)
+                sd.play(samples, OUT_SR)
                 while sd.get_stream().active and not self._stopped.is_set():
                     self._stopped.wait(0.05)
             else:

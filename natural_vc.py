@@ -33,6 +33,7 @@ RETUNE_SEMITONES = 0.25     # move the pitch ratio only when it changes this muc
 
 class NaturalEngine:
     CHUNK = BLOCK
+    OUT_SR = SR  # the daemon upsamples it for playback
 
     def __init__(self) -> None:
         self.target_f0 = 220.0

@@ -36,6 +36,7 @@ import json
 import math
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -67,6 +68,10 @@ SPEAKER_FILE = (
 )
 PRESETS_FILE = SPEAKER_FILE.with_name("presets.json")
 TAKE_MAX_S = 60
+# Optional hooks: executables run when the microphone starts and stops being used (ON, Hear
+# myself or Record), e.g. to pause heavy background jobs, since the voice model needs the CPU.
+# "session-stop" also runs at start-up, in case the last run was killed while in use.
+HOOK_DIR = SPEAKER_FILE.parent / "hooks"
 
 
 def load_presets() -> list[dict[str, Any]]:
@@ -101,6 +106,18 @@ def emit(event: dict[str, Any]) -> None:
 def log(msg: str) -> None:
     sys.stderr.write(f"[daemon_vc] {msg}\n")
     sys.stderr.flush()
+
+
+def run_hook(name: str) -> None:
+    path = HOOK_DIR / name
+    if not os.access(path, os.X_OK):
+        return
+    try:
+        res = subprocess.run([str(path)], capture_output=True, text=True, timeout=15, check=False)
+        if res.returncode:
+            log(f"hook {name} exited {res.returncode}: {res.stderr.strip()[-300:]}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"hook {name}: {exc}")
 
 
 # The sliders. Age 12-16 and Boy-Girl pick a target pitch and formant scale between six real
@@ -225,6 +242,7 @@ class VoiceMorphDaemon:
         vm_audio.raise_priority()
         # A previous run may have been killed while ON: start from a clean OFF.
         vm_audio.undo_system_changes()
+        run_hook("session-stop")
 
     # -- state ---------------------------------------------------------------
 
@@ -237,7 +255,7 @@ class VoiceMorphDaemon:
             "voice": self.voice,
             "bypass": self.bypass,
             "recording": self.recording,
-            "take_s": round(sum(len(b) for b in self.take_changed) / vm_audio.SR, 1),
+            "take_s": round(sum(len(b) for b in self.take_changed) / vm_audio.OUT_SR, 1),
             "playing": self.player is not None and self.player.active(),
             "presets": self.presets,
             "mic": self.mic_desc,
@@ -377,12 +395,14 @@ class VoiceMorphDaemon:
             self.emit_state()
         with self.engine_lock:
             self.engine.reset()
+        run_hook("session-start")
         blocks: queue.Queue = queue.Queue(maxsize=50)  # ~1 s of 20 ms blocks
         try:
             self.session = vm_audio.open_session(blocks, virtual_mic)
         except Exception as exc:
             log(f"start failed: {exc}")
             self.session = None
+            run_hook("session-stop")
             self.want_on = self.want_listen = False
             self.status, self.error = "error", f"Could not turn on: {exc}"
             return
@@ -402,6 +422,7 @@ class VoiceMorphDaemon:
         if self.process_thread is not None:
             self.process_thread.join(timeout=2.0)
             self.process_thread = None
+        run_hook("session-stop")
         f0 = self.engine.speaker_f0()
         if f0 is not None:
             try:
@@ -415,7 +436,12 @@ class VoiceMorphDaemon:
     def _process_loop(self, blocks: queue.Queue, session) -> None:
         from scipy.signal import lfilter
 
+        # The RVC engine gates its own input between words and renders at OUT_SR; the DSP
+        # engine's 16 kHz output needs the noise gate and upsampling.
+        dsp = self.engine.OUT_SR != vm_audio.OUT_SR
         gate = NoiseGate(GATE_DB)
+        up_out = vm_audio.Upsampler()
+        up_dry = vm_audio.Upsampler()  # your own voice, for A/B and takes
         # DC blocker (one-pole high-pass, ~13 Hz). Laptop microphones can carry a DC offset
         # (this laptop's: -35 dBFS over a -63 dBFS noise floor) that would bias the pitch
         # analysis and hold the noise gate open.
@@ -438,15 +464,18 @@ class VoiceMorphDaemon:
             with self.engine_lock:
                 out = self.engine.process_chunk(samples)
             load = 0.8 * load + 0.2 * ((time.perf_counter() - t0) * 1000.0 / block_ms)
-            out = np.clip(gate.apply(out), -1.0, 1.0).astype(np.float32, copy=False)
+            if dsp and len(out):
+                out = up_out.process(gate.apply(out))
+            out = np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+            dry = up_dry.process(samples)
             if session.virtual_mic:
                 session.output.push(out)
             monitor = self.monitor
             if monitor is not None:
-                monitor.output.push(samples if self.bypass else out)
+                monitor.output.push(dry if self.bypass else out)
             if self.recording:
                 self.take_changed.append(out)
-                self.take_original.append(samples)
+                self.take_original.append(dry)
                 if len(self.take_original) * vm_audio.BLOCK >= TAKE_MAX_S * vm_audio.SR:
                     self.recording = False  # full: stop and let the UI know
                     threading.Thread(target=self._take_done, daemon=True).start()

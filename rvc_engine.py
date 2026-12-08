@@ -36,7 +36,9 @@ import numpy as np
 import onnxruntime as ort
 from scipy.signal import medfilt, resample_poly
 
-SR = 16000
+SR = 16000                   # input (HuBERT and RMVPE run at 16 kHz)
+OUT_SR = 48000               # output: the generator's 40 kHz, resampled
+UP = OUT_SR // SR
 CHUNK_SAMPLES = 320          # the daemon's 20 ms blocks
 BLOCK_S = 0.25               # new audio per inference
 CONTEXT_S = 1.0              # past audio HuBERT sees in front of the block
@@ -44,9 +46,11 @@ THREADS = 6                  # onnxruntime intra-op threads, per stage (no spinn
 HUBERT = "hubert.onnx"       # fp32: int8 costs Hebrew intelligibility
 XFADE_S = 0.05               # SOLA crossfade
 SEARCH = 160                 # 10 ms SOLA search
-RMS_MIX = 1.0                # 1 = the model's own loudness envelope; <1 follows the input's
 F0_MEDIAN = 0                # median-filter length (10 ms frames) on the pitch track; 0 = off
-MAX_BACKLOG = 2              # blocks queued in the two stages before blocks are skipped
+# Blocks queued in the two stages before blocks are skipped (come out as silence). A slow
+# block or two only delays the voice, which the jitter buffer takes back in the next pause;
+# skipping loses syllables, so it is kept for a machine that stays too slow.
+MAX_BACKLOG = 4
 
 # Voices: model file stem -> description. Licences/credits: see README in the model folder.
 VOICES = {
@@ -63,10 +67,16 @@ USER_F0_FRAMES = 1500
 MIN_FRAMES = 50
 RETUNE_SEMITONES = 0.25
 
-# Input gate: 10 ms frames under max(GATE_DB, noise floor + 10 dB) are zeroed before
-# RVC, which otherwise turns breath and room noise into a voiced "aah".
-GATE_DB = -50.0
+# Input gate: silence between words is zeroed before RVC, which otherwise turns breath
+# and room noise into a voiced "aah". It must never cut into words: soft consonants and
+# word ends ("li" in "sheli") sit only 5-10 dB above a quiet microphone's noise floor.
+# So it opens at floor + 10 dB (at least OPEN_MIN_DB), stays open down to floor + 4 dB,
+# holds HOLD_FRAMES after that, and opens PREROLL_FRAMES early for the soft onset.
+OPEN_MIN_DB = -62.0
 ABOVE_FLOOR = 10.0 ** (10.0 / 20.0)
+STAY_ABOVE_FLOOR = 10.0 ** (4.0 / 20.0)
+HOLD_FRAMES = 20             # 10 ms frames
+PREROLL_FRAMES = 6
 FLOOR_RISE = 1.0012          # per 10 ms frame (~1 dB/s), falls at once
 F0_MIN, F0_MAX = 50.0, 1100.0
 MEL_MIN, MEL_MAX = 1127 * math.log(1 + F0_MIN / 700), 1127 * math.log(1 + F0_MAX / 700)
@@ -93,16 +103,18 @@ def _session(path: Path, threads: int) -> ort.InferenceSession:
 
 class RVCEngine:
     CHUNK = CHUNK_SAMPLES
+    OUT_SR = OUT_SR
 
     def __init__(self, voice: str = DEFAULT_VOICE, block_s: float = BLOCK_S,
                  context_s: float = CONTEXT_S, threads: int = THREADS,
-                 hubert: str = HUBERT, xfade_s: float = XFADE_S, rms_mix: float = RMS_MIX,
+                 hubert: str = HUBERT, xfade_s: float = XFADE_S,
                  f0_median: int = F0_MEDIAN, threaded: bool = True) -> None:
         self.dir = model_dir()
         self.block = int(round(block_s * 100)) * 160
         self.context = int(round(context_s * 100)) * 160
         self.xfade = int(round(xfade_s * 100)) * 160
-        self.rms_mix = rms_mix
+        # Output runs at OUT_SR: UP output samples per input sample.
+        self.oblock, self.oxfade, self.osearch = UP * self.block, UP * self.xfade, UP * SEARCH
         self.f0_median = f0_median
         self.threads = threads
         self.win = self.context + self.xfade + SEARCH + self.block
@@ -116,13 +128,13 @@ class RVCEngine:
         self.hann = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(1024) / 1024)).astype(np.float32)
         cents = 20 * np.arange(360) + 1997.3794084376191
         self.cents = np.pad(cents, (4, 4)).astype(np.float32)
-        t = np.linspace(0.0, 1.0, self.xfade, dtype=np.float32)
+        t = np.linspace(0.0, 1.0, self.oxfade, dtype=np.float32)
         self.fade_in = np.sin(0.5 * np.pi * t) ** 2
         self.fade_out = 1.0 - self.fade_in
         self.target_f0 = 220.0
         self.key = 0.0
         self.user_f0: collections.deque[float] = collections.deque(maxlen=USER_F0_FRAMES)
-        self.floor = 10.0 ** (GATE_DB / 20.0) / ABOVE_FLOOR
+        self.floor = 10.0 ** (OPEN_MIN_DB / 20.0) / ABOVE_FLOOR
         self.voice = ""
         self.gen = None
         self.lock = threading.Lock()        # stage 1 state (input history, pitch cache)
@@ -130,6 +142,10 @@ class RVCEngine:
         self.out_lock = threading.Lock()
         self.threaded = threaded
         self.generation = 0
+        # First runs of an ONNX session are slow (memory planning); doing them now keeps
+        # them from stalling the first words into a skipped block.
+        self.hubert.run(None, {"x": np.zeros((1, self.win), dtype=np.float32)})
+        self._f0(np.zeros(self.f0_len, dtype=np.float32))
         self.set_model(voice)
         self.reset()
         self.jobs: queue.Queue = queue.Queue()
@@ -161,6 +177,14 @@ class RVCEngine:
         if name == self.voice:
             return
         gen = _session(self.dir / f"{name}_B{self.block // 16}_C{self.context // 16}_X{self.xfade // 16}.onnx", self.threads)
+        dim = gen.get_inputs()[0].shape[-1]
+        gen.run(None, {  # warm-up, as in __init__
+            "feats": np.zeros((1, self.p_len, dim), dtype=np.float32),
+            "p_len": np.array([self.p_len], dtype=np.int64),
+            "pitch": np.ones((1, self.p_len), dtype=np.int64),
+            "pitchf": np.zeros((1, self.p_len), dtype=np.float32),
+            "sid": np.array([0], dtype=np.int64),
+        })
         with self.synth_lock:
             self.gen, self.voice = gen, name
 
@@ -173,12 +197,13 @@ class RVCEngine:
             self.input_wav = np.zeros(self.win, dtype=np.float32)
             self.cache_pitch = np.ones(1024, dtype=np.int64)
             self.cache_pitchf = np.zeros(1024, dtype=np.float32)
-            self.sola = np.zeros(self.xfade, dtype=np.float32)
+            self.sola = np.zeros(self.oxfade, dtype=np.float32)
             self.silent = True
+            self.hold = 0  # gate frames left open after the voice fell under the floor
 
     def process_chunk(self, block: np.ndarray) -> np.ndarray:
         """Feed any number of 16 kHz samples; returns whatever converted audio is ready
-        (BLOCK samples per finished block, or nothing). With threaded=True the conversion
+        (at OUT_SR: UP * BLOCK samples per finished block, or nothing). With threaded=True the conversion
         runs on a worker thread, so this returns at once."""
         x = np.asarray(block, dtype=np.float32)
         with self.out_lock:
@@ -231,28 +256,30 @@ class RVCEngine:
         if force or abs(key - self.key) >= RETUNE_SEMITONES:
             self.key = key
 
-    @staticmethod
-    def _rms(x: np.ndarray, n: int) -> np.ndarray:
-        """40 ms RMS every 10 ms, linearly interpolated to n samples."""
-        x = np.pad(x[:n], (0, max(0, n - len(x))))
-        sq = np.cumsum(np.concatenate([[0.0], np.pad(x, 320).astype(np.float64) ** 2]))
-        c = np.arange(0, n + 1, 160)
-        r = np.sqrt((sq[c + 640] - sq[c]) / 640)
-        return np.interp(np.arange(n), c, r).astype(np.float32)
-
     def _gate(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Zero quiet 10 ms frames (40 ms RMS window); returns gated audio and loud mask."""
+        """Zero the pauses between words (10 ms frames, 40 ms RMS window); returns the
+        gated audio and the mask of loud frames (for measuring the speaker's pitch)."""
         p = np.pad(x, (240, 240))
         sq = np.cumsum(np.concatenate([[0.0], p.astype(np.float64) ** 2]))
         idx = np.arange(len(x) // 160) * 160  # window start in the padded signal
         rms = np.sqrt((sq[idx + 640] - sq[idx]) / 640)
-        base = 10.0 ** (GATE_DB / 20.0)
+        base = 10.0 ** (OPEN_MIN_DB / 20.0)
         loud = np.empty(len(rms), dtype=bool)
+        keep = np.zeros(len(rms), dtype=bool)
         for i, r in enumerate(rms):
             self.floor = max(1e-5, min(float(r), self.floor * FLOOR_RISE))
             loud[i] = r >= max(base, self.floor * ABOVE_FLOOR)
+            if loud[i]:
+                keep[max(0, i - PREROLL_FRAMES): i + 1] = True
+                self.hold = HOLD_FRAMES
+            elif self.hold and r >= self.floor * STAY_ABOVE_FLOOR:
+                keep[i] = True
+                self.hold = HOLD_FRAMES
+            elif self.hold:
+                keep[i] = True
+                self.hold -= 1
         mask = np.zeros(len(x), dtype=np.float32)
-        mask[: len(loud) * 160] = np.repeat(loud, 160)
+        mask[: len(keep) * 160] = np.repeat(keep, 160)
         return x * mask, loud
 
     def _f0(self, x: np.ndarray) -> np.ndarray:
@@ -319,15 +346,14 @@ class RVCEngine:
                 "feats": feats.astype(np.float32),
                 "pitch": self.cache_pitch[None, -self.p_len:].copy(),
                 "pitchf": self.cache_pitchf[None, -self.p_len:].copy(),
-                "input": w[self.context:].copy(),
             }
 
     def _synth(self, job: dict | None) -> np.ndarray:
-        """Stage 2: generator, 40 -> 16 kHz, loudness mix, SOLA crossfade."""
+        """Stage 2: generator, 40 -> 48 kHz, SOLA crossfade."""
         with self.synth_lock:
-            xf = self.xfade
+            xf = self.oxfade
             if job is None:
-                out = np.zeros(self.block, dtype=np.float32)
+                out = np.zeros(self.oblock, dtype=np.float32)
                 if not self.silent:
                     out[:xf] = self.sola * self.fade_out
                 self.silent = True
@@ -341,18 +367,15 @@ class RVCEngine:
                 "pitchf": job["pitchf"],
                 "sid": np.array([0], dtype=np.int64),
             })[0].reshape(-1)
-            y = resample_poly(audio, 2, 5).astype(np.float32)  # 40 kHz -> 16 kHz
-            if self.rms_mix < 1.0:  # loudness envelope towards the input's (RVC's rms_mix_rate)
-                y *= (self._rms(job["input"], len(y))
-                      / np.maximum(self._rms(y, len(y)), 1e-3)) ** (1.0 - self.rms_mix)
+            y = resample_poly(audio, 6, 5).astype(np.float32)  # 40 kHz -> 48 kHz
 
             # SOLA: find where the new audio best continues the previous block's tail.
-            seg = y[: xf + SEARCH]
+            seg = y[: xf + self.osearch]
             nom = np.correlate(seg, self.sola, "valid")
             sq = np.cumsum(np.concatenate([[0.0], seg.astype(np.float64) ** 2]))
             den = np.sqrt(sq[xf:] - sq[:-xf] + 1e-8)
             off = int(np.argmax(nom / den))
             y = y[off:]
             y[:xf] = y[:xf] * self.fade_in + self.sola * self.fade_out
-            self.sola = y[self.block: self.block + xf].copy()
-            return y[: self.block].copy()
+            self.sola = y[self.oblock: self.oblock + xf].copy()
+            return y[: self.oblock].copy()
