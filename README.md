@@ -1,12 +1,12 @@
 # Voice Morph
 
 A real-time voice changer with one ON/OFF button. It makes your voice sound like a teenage
-boy or girl; your words, accent and intonation stay yours. Works in Zoom, Meet, Discord,
+boy; your words, accent and intonation stay yours. Works in Zoom, Meet, Discord,
 browsers and any other app that uses a microphone.
 
-- **Boy / Girl** picks the voice; **Pitch** moves it up (younger) or down (older).
-- **Hear myself** plays the new voice to your headphones; **Record** and **Play** let you
-  check a take.
+- **Pitch** sets how far your pitch is raised. It stays where you put it.
+- **Record** a take of yourself once, then **Play** it at any pitch: move the slider and it
+  plays again in the new voice. **Hear myself** plays the live voice to your headphones.
 - **ON** creates a virtual microphone and makes it the default; **OFF** puts everything back.
 
 ## Windows (64-bit)
@@ -39,20 +39,17 @@ Two engines; the app picks RVC when its model files are installed, else the DSP 
 **RVC** (`rvc_engine.py`, Linux for now): a neural voice model re-voices your speech, keeping
 your words, accent and pitch contour ([RVC v2](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI)
 run as ONNX models through OpenVINO on the CPU, streamed like RVC's realtime GUI: 0.5 s blocks
-with 1 s of context, SOLA joins, 48 kHz output). Nothing is gated: sounds the model cannot
-voice (laughs, coughs, breaths) pass through as they are. Delay is about 1 s, and it needs
-most of an 8-core CPU. Its model files go in `~/.local/share/voicemorph/rvc/` and are not
-distributed here: the public teen voice models it was tested with do not allow redistribution.
+with 1 s of context, SOLA joins, 48 kHz output). Nothing is gated: where the model goes
+silent on a sound it cannot voice (laughs, coughs, breaths), a pitch-shifted copy of the
+input fills in. Delay is about 1.2 s, and it needs most of an 8-core CPU. Its model files go
+in `~/.local/share/voicemorph/rvc/` and are not distributed here: the public voice model it
+was tested with does not allow redistribution.
 
 **DSP** (`natural_vc.py`): streams your microphone in 20 ms blocks through
 [Rubber Band](https://breakfastquay.com/rubberband/) (R3 engine, real-time mode, via
 [pylibrb](https://github.com/pawel-glomski/pylibrb)), which shifts the pitch (keeping the
-shape of your intonation) and scales the formants. The shift is the target pitch over your
-own median pitch, measured live with WORLD's DIO tracker
-([pyworld](https://github.com/JeremyCCHsu/Python-Wrapper-for-World-Vocoder)). The target
-pitches come from real 12–16-year-old speakers in
-[Samrómur Children](https://huggingface.co/datasets/language-and-voice-lab/samromur_children)
-(CC BY 4.0). The app is Rust (tao/wry) around a small Python engine (`daemon_vc.py`).
+shape of your intonation) and scales the formants with it. The app is Rust (tao/wry) around
+a small Python engine (`daemon_vc.py`).
 
 Optional hooks: executables `~/.config/voicemorph/hooks/session-start` and `session-stop`
 run when Voice Morph starts and stops using the microphone (ON, Hear myself or Record), for

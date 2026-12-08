@@ -62,9 +62,6 @@ body { overflow-x: hidden; overflow-y: auto; user-select: none; -webkit-user-sel
 
 .controls { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-s); max-width: 360px; }
 
-.choice { display: flex; gap: var(--space-s); }
-.choice .listen { flex: 1; justify-content: center; }
-
 .status { min-height: 22px; max-width: 340px; }
 .hint { min-height: 16px; max-width: 340px; }
 .muted { color: var(--muted); }

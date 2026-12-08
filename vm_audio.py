@@ -87,7 +87,7 @@ def put_dropping_oldest(blocks: queue.Queue, item: Any) -> None:
 # above zero. Like a VoIP jitter buffer (WebRTC NetEQ), the buffer keeps a safety margin
 # for that lowest level and grows it after each underrun. An engine delivering in bursts
 # (RVC: a block at a time) has a compute time that varies with the burst's size, so the
-# margin is at least a quarter of the largest burst. Playback (re)starts a margin's time
+# margin is at least half the largest burst. Playback (re)starts a margin's time
 # after audio arrives, so a bursty engine is not held back a whole extra burst; silence
 # arriving before that is dropped (it would start the clock early). Whenever the lowest
 # level over a window sat above the margin, the surplus is cut out of the next quiet
@@ -98,7 +98,7 @@ def put_dropping_oldest(blocks: queue.Queue, item: Any) -> None:
 SAFETY_START = int(0.04 * OUT_SR)
 SAFETY_TOP = int(0.30 * OUT_SR)
 SAFETY_GROW = int(0.04 * OUT_SR)
-BURST_SHARE = 4                  # margin >= largest push / BURST_SHARE
+BURST_SHARE = 2                  # margin >= largest push / BURST_SHARE
 WINDOW = 3 * OUT_SR              # samples per lowest-level window
 TRIM_MIN = int(0.01 * OUT_SR)    # surplus worth cutting
 TRIM_FRAME = int(0.01 * OUT_SR)  # surplus is cut in 10 ms frames ...

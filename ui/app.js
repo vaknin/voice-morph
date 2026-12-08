@@ -1,7 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   let state = { on: false, status: "loading", voice: null, mic: "", error: "" };
-  const SLIDERS = ["pitch"];
+  const SLIDERS = ["semitones"];
   // Values the user set and the engine may not have echoed yet; a slider shows these, never
   // an older engine state, so it cannot jump back while being dragged.
   const pending = {};
@@ -68,16 +68,14 @@
     const play = $("play");
     play.disabled = !ready || !state.take_s || state.recording;
     play.setAttribute("aria-pressed", String(!!state.playing));
-    $("play-label").textContent = state.playing ? "Stop" : state.take_s ? `Play ${state.take_s}s` : "Play";
-    const girl = !!(state.voice && state.voice.girl);
-    $("boy").setAttribute("aria-pressed", String(!girl));
-    $("girl").setAttribute("aria-pressed", String(girl));
+    $("play-label").textContent = state.rendering ? "Converting…"
+      : state.playing ? "Stop" : state.take_s ? `Play ${state.take_s}s` : "Play";
 
     renderSliders();
   }
 
   function sliderText(key, v) {
-    return v === 0 ? "teen" : `${v > 0 ? "+" : ""}${v} semitones`;
+    return `+${v} semitones`;
   }
 
   function renderSliders() {
@@ -147,14 +145,7 @@
     if (state.status !== "loading") send({ cmd: "record", on: !state.recording });
   };
   $("record").addEventListener("click", record);
-  $("play").addEventListener("click", () => send({ cmd: "play_take", on: !state.playing }));
-  for (const [id, girl] of [["boy", 0], ["girl", 1]]) {
-    $(id).addEventListener("click", () => {
-      pending.girl = girl;
-      sendVoice();
-      render();
-    });
-  }
+  $("play").addEventListener("click", () => send({ cmd: "play_take", on: !(state.playing || state.rendering) }));
   document.addEventListener("keydown", (e) => {
     if (e.target !== document.body) return;
     if (e.key === " ") {

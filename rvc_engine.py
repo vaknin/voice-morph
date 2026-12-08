@@ -15,15 +15,18 @@ Ryzen 7 5700U) + the player's margin; ~1 s in all. All three networks run one af
 other on one worker thread with all THREADS. The compute per block barely depends on the
 block (HuBERT and the generator see the whole 1 s context every time): 0.5 s blocks keep it
 at ~60% of real time on that laptop; 0.25/0.35 s blocks took 80-110% and lost audio.
-Model files (hubert.onnx, rmvpe.onnx, rmvpe_mel.npy and per voice
-<voice>_B<ms>_C<ms>_X<ms>.onnx, the generator exported for this BLOCK/CONTEXT/XFADE) live in
-~/.local/share/voicemorph/rvc (Windows: %LOCALAPPDATA%\\voicemorph\\rvc).
+Model files (hubert.onnx, rmvpe.onnx, rmvpe_mel.npy and <VOICE>_B<ms>_C<ms>_X<ms>.onnx, the
+generator exported for this BLOCK/CONTEXT/XFADE) live in ~/.local/share/voicemorph/rvc
+(Windows: %LOCALAPPDATA%\\voicemorph\\rvc).
 
-Measured 8 Dec on a 63 s Hebrew clip (kurage, boy 14; DNSMOS overall, official offline RVC
-3.24): context 1.0 s with block 0.25 s 3.20, block 0.2 s 3.17; context 0.3/0.5 s 3.09/3.10
-and Hebrew transcription errors up (CER 16%/11% vs 8%); int8 HuBERT 3.00 (CER 18%); a 100 ms
-crossfade, loudness mixing and a pitch median filter brought nothing. Pitch contour kept
-(RMVPE log-F0 correlation 0.99).
+The key is fixed (set_key, the app's slider): the voice never drifts with the speaker's
+pitch. Measured 8 Dec on a 63 s Hebrew clip (DNSMOS overall, official offline RVC 3.24):
+context 1.0 s with block 0.25 s 3.20; context 0.3/0.5 s 3.09/3.10 and Hebrew transcription
+errors up (CER 16%/11% vs 8%); with 0.5 s blocks context 1.5 s measured the same as 1.0 s and
+2.0 s worse (3.15); int8 HuBERT 3.00 (CER 18%); a 100 ms crossfade, loudness mixing, a pitch
+median filter and +12/+18 dB of input gain (the model's output level and quality do not
+depend on it) brought nothing. Streamed pitch matches whole-file RMVPE (median 0.02
+semitones, 2% of voiced frames over 1 semitone off).
 """
 
 from __future__ import annotations
@@ -38,7 +41,8 @@ from pathlib import Path
 
 import numpy as np
 import openvino as ov
-from scipy.signal import medfilt, resample_poly
+import pylibrb as rb
+from scipy.signal import butter, resample_poly, sosfilt
 
 SR = 16000                   # input (HuBERT and RMVPE run at 16 kHz)
 OUT_SR = 48000               # output: the generator's 40 kHz, resampled
@@ -50,44 +54,38 @@ THREADS = 8                  # OpenVINO inference threads
 HUBERT = "hubert.onnx"       # fp32: int8 costs Hebrew intelligibility
 XFADE_S = 0.05               # SOLA crossfade
 SEARCH = 160                 # 10 ms SOLA search
-F0_MEDIAN = 0                # median-filter length (10 ms frames) on the pitch track; 0 = off
 # Blocks queued before blocks are skipped (come out unconverted, as the dry input). A slow
 # block or two only delays the voice, which the jitter buffer takes back in the next quiet
 # stretch; skipping is kept for a machine that stays too slow.
 MAX_BACKLOG = 4
 
-# Voices: model file stem -> description. Licences/credits: see README in the model folder.
-VOICES = {
-    "kurage": "boy (Kikoto Kurage, CV: Kikyo Hiroto)",
-    "shigure": "boy (Tokina Shigure, CV: Marukoro)",
-    "tsukuyomi": "girl (Tsukuyomi-chan, CV: Rei Yumesaki)",
-    "amitaro": "girl (Amitaro)",
-}
-DEFAULT_VOICE = "kurage"
-
-# Speaker pitch, as in natural_vc: median of loud voiced 10 ms frames over the last 15 s.
-DEFAULT_USER_F0 = 110.0
-USER_F0_FRAMES = 1500
-MIN_FRAMES = 50
-RETUNE_SEMITONES = 0.25
+# The one voice: Kikoto Kurage, a teen boy (CV: Kikyo Hiroto; licence/credit in README in the
+# model folder). Swept on Aviv's 63 s Hebrew clip (his voice ~80 Hz) at +3..+18 semitones
+# against Amitaro +12..+24, Shigure +3..+12 and Tsukuyomi +15..+22: Kurage at +12 (output
+# ~160 Hz) scored best and most even (DNSMOS 3.29, 2 s-local DNSMOS mean 2.91, 10th
+# percentile 2.59, CER 5.6%); the girls lost quality at girls' pitches (Amitaro +18..+24:
+# DNSMOS 3.01-2.85, CER 10-13%), Shigure and Tsukuyomi were below Kurage at every key.
+VOICE = "kurage"
+DEFAULT_KEY = 12.0
 
 # No input gate: every sound of the input goes through the voice model, breaths, laughs,
-# coughs and the room included. The room's noise floor is the 3rd percentile of the last
-# FLOOR_FRAMES 10 ms frames; the speaker's own voice (for measuring his pitch) is 8 dB over it.
-LOUD_ABOVE_FLOOR = 10.0 ** (8.0 / 20.0)
-FLOOR_FRAMES = 800
-# The voice model only re-voices speech: for laughs, coughs, sighs, a held "mmm" or noise its
-# HuBERT features are nothing it has learned, and it goes (nearly) silent; on Aviv's 63 s
-# Hebrew clip official offline RVC left 2.5 s of a sound between two words out, with every
-# voice model. Where the model's output is FILL_FROM_DB or more under the input, the input
-# itself is mixed in, all of it from FILL_FULL_DB down: those sounds come through as they
-# were (not re-voiced). Only sound over the room's floor is filled (fading in from
-# FILL_OVER_FLOOR_DB to 6 dB above that). Measured on the clip (kurage): DNSMOS 3.09 and
-# Hebrew CER 5.9% vs 3.20 and 6.7% without filling; filling from -15 dB, or the steady room
-# noise too, cost intelligibility (CER 9.5-12%).
+# coughs and the room included. The voice model only re-voices speech: for laughs, coughs,
+# sighs, a held "mmm" or noise its HuBERT features are nothing it has learned, and it goes
+# (nearly) silent; on Aviv's 63 s Hebrew clip official offline RVC left 2.5 s of a sound
+# between two words out, with every voice model. Where the model's output is FILL_FROM_DB or
+# more under the input, the input shifted to the same key by Rubber Band (formants scaled
+# with it) is mixed in, all of it from FILL_FULL_DB down: those sounds come through at the
+# voice's pitch, not re-voiced, and nothing goes missing (skipped blocks too). Measured on
+# the clip (key +12): 7% of loud frames filled; DNSMOS 3.26 and CER 5.9% with the room's
+# steady noise filled too, the same as without it; a fill from -12 dB measured the same.
 FILL_FROM_DB = -20.0
 FILL_FULL_DB = -30.0
-FILL_OVER_FLOOR_DB = 6.0
+# Input high-pass: breath blasts and bumps on the microphone are mostly below 50 Hz; the model
+# drops them, so the dry fill played them back as a muddy rumble (on the 63 s clip, 2/3 of
+# the filled frames). Measured: DNSMOS 3.10 -> 3.27, filled frames 20% -> 7%.
+HIGHPASS_HZ = 80.0
+SHIFT_CONTEXT = 1600  # 100 ms of input in front of what is shifted
+FORMANT_PER_SEMITONE = 0.009  # as natural_vc
 F0_MIN, F0_MAX = 50.0, 1100.0
 MEL_MIN, MEL_MAX = 1127 * math.log(1 + F0_MIN / 700), 1127 * math.log(1 + F0_MAX / 700)
 
@@ -120,23 +118,19 @@ class RVCEngine:
     CHUNK = CHUNK_SAMPLES
     OUT_SR = OUT_SR
 
-    def __init__(self, voice: str = DEFAULT_VOICE, block_s: float = BLOCK_S,
-                 context_s: float = CONTEXT_S, threads: int = THREADS,
-                 hubert: str = HUBERT, xfade_s: float = XFADE_S,
-                 f0_median: int = F0_MEDIAN, threaded: bool = True) -> None:
+    def __init__(self, block_s: float = BLOCK_S, context_s: float = CONTEXT_S,
+                 threads: int = THREADS, xfade_s: float = XFADE_S, threaded: bool = True) -> None:
         self.dir = model_dir()
         self.block = int(round(block_s * 100)) * 160
         self.context = int(round(context_s * 100)) * 160
         self.xfade = int(round(xfade_s * 100)) * 160
         # Output runs at OUT_SR: UP output samples per input sample.
         self.oblock, self.oxfade, self.osearch = UP * self.block, UP * self.xfade, UP * SEARCH
-        self.f0_median = f0_median
-        self.threads = threads
         self.win = self.context + self.xfade + SEARCH + self.block
         self.p_len = self.win // 160
         fe = self.block + 800  # RMVPE input: block + 50 ms, padded to its 32-frame grid
         self.f0_len = 5120 * ((fe - 1) // 5120 + 1) - 160
-        self.hubert = _Net(self.dir / hubert, threads)
+        self.hubert = _Net(self.dir / HUBERT, threads)
         self.rmvpe = _Net(self.dir / "rmvpe.onnx", threads)
         self.mel_basis = np.load(self.dir / "rmvpe_mel.npy")
         self.hann = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(1024) / 1024)).astype(np.float32)
@@ -145,12 +139,9 @@ class RVCEngine:
         t = np.linspace(0.0, 1.0, self.oxfade, dtype=np.float32)
         self.fade_in = np.sin(0.5 * np.pi * t) ** 2
         self.fade_out = 1.0 - self.fade_in
-        self.target_f0 = 220.0
-        self.key = 0.0
-        self.user_f0: collections.deque[float] = collections.deque(maxlen=USER_F0_FRAMES)
-        self.levels: collections.deque[float] = collections.deque(maxlen=FLOOR_FRAMES)
-        self.voice = ""
-        self.gen = None
+        self.key = DEFAULT_KEY
+        self.hp_sos = butter(4, HIGHPASS_HZ, "highpass", fs=SR, output="sos")
+        self.gen = _Net(self.dir / f"{VOICE}_B{self.block // 16}_C{self.context // 16}_X{self.xfade // 16}.onnx", threads)
         self.lock = threading.Lock()        # analysis state (input history, pitch cache)
         self.synth_lock = threading.Lock()  # synthesis state (generator, SOLA tail)
         self.out_lock = threading.Lock()
@@ -160,42 +151,23 @@ class RVCEngine:
         # them from stalling the first words into a skipped block.
         self.hubert.run({"x": np.zeros((1, self.win), dtype=np.float32)})
         self._f0(np.zeros(self.f0_len, dtype=np.float32))
-        self.set_model(voice)
-        self.reset()
-        self.jobs: queue.Queue = queue.Queue()
-        if threaded:
-            threading.Thread(target=self._worker, daemon=True, name="rvc").start()
-
-    # -- interface shared with NaturalEngine ----------------------------------------
-
-    def speaker_f0(self) -> float | None:
-        return self._user_f0() if len(self.user_f0) >= MIN_FRAMES else None
-
-    def seed_speaker_f0(self, f0: float) -> None:
-        if 50.0 <= f0 <= 400.0:
-            self.user_f0.extend([float(f0)] * MIN_FRAMES)
-            self._retune(force=True)
-
-    def set_target(self, target_f0: float, formant: float = 1.0) -> None:
-        """formant is ignored: the voice model sets the vocal tract."""
-        self.target_f0 = float(target_f0)
-        self._retune(force=True)
-
-    def set_model(self, name: str) -> None:
-        if name not in VOICES:
-            raise ValueError(f"unknown RVC voice {name!r}")
-        if name == self.voice:
-            return
-        gen = _Net(self.dir / f"{name}_B{self.block // 16}_C{self.context // 16}_X{self.xfade // 16}.onnx", self.threads)
-        gen.run({  # warm-up, as in __init__
+        self.gen.run({
             "feats": np.zeros((1, self.p_len, 768), dtype=np.float32),
             "p_len": np.array([self.p_len], dtype=np.int64),
             "pitch": np.ones((1, self.p_len), dtype=np.int64),
             "pitchf": np.zeros((1, self.p_len), dtype=np.float32),
             "sid": np.array([0], dtype=np.int64),
         })
-        with self.synth_lock:
-            self.gen, self.voice = gen, name
+        self.reset()
+        self.jobs: queue.Queue = queue.Queue()
+        if threaded:
+            threading.Thread(target=self._worker, daemon=True, name="rvc").start()
+
+    # -- interface -------------------------------------------------------------------
+
+    def set_key(self, semitones: float) -> None:
+        """Transpose the speaker's pitch by a fixed number of semitones (the app's slider)."""
+        self.key = float(semitones)
 
     def reset(self) -> None:
         with self.lock, self.synth_lock, self.out_lock:
@@ -208,6 +180,22 @@ class RVCEngine:
             self.cache_pitchf = np.zeros(1024, dtype=np.float32)
             self.sola = np.zeros(self.oxfade, dtype=np.float32)
             self.silent = True
+            self.hp_zi = np.zeros((2, 2))
+
+    def render(self, x: np.ndarray) -> np.ndarray:
+        """Convert a whole recording (16 kHz) with the live pipeline, from a fresh state, as
+        fast as the machine goes; returns it at OUT_SR, aligned with x. Leaves the engine
+        reset for live use."""
+        self.reset()
+        lead = self.xfade + SEARCH  # the output runs this much behind the input
+        m = len(x)
+        n = -(-(m + lead) // self.block) * self.block
+        x = np.pad(np.asarray(x, dtype=np.float32), (0, n - m))
+        try:
+            y = np.concatenate([self._convert(x[i:i + self.block]) for i in range(0, n, self.block)])
+        finally:
+            self.reset()
+        return y[UP * lead: UP * (lead + m)]
 
     def process_chunk(self, block: np.ndarray) -> np.ndarray:
         """Feed any number of 16 kHz samples; returns whatever converted audio is ready
@@ -249,25 +237,6 @@ class RVCEngine:
                 if gen == self.generation:
                     self.output.append(y)
 
-    def _user_f0(self) -> float:
-        return float(np.median(self.user_f0)) if len(self.user_f0) >= MIN_FRAMES else DEFAULT_USER_F0
-
-    def _retune(self, force: bool = False) -> None:
-        key = 12.0 * math.log2(self.target_f0 / self._user_f0())
-        if force or abs(key - self.key) >= RETUNE_SEMITONES:
-            self.key = key
-
-    def _loud(self, x: np.ndarray) -> tuple[np.ndarray, float]:
-        """Per 10 ms frame (40 ms RMS window): is it 8 dB over the room's noise floor?
-        Also returns that floor (RMS)."""
-        p = np.pad(x, (240, 240))
-        sq = np.cumsum(np.concatenate([[0.0], p.astype(np.float64) ** 2]))
-        idx = np.arange(len(x) // 160) * 160  # window start in the padded signal
-        rms = np.sqrt((sq[idx + 640] - sq[idx]) / 640)
-        self.levels.extend(rms.tolist())
-        floor = max(1e-5, float(np.percentile(self.levels, 3)))
-        return rms >= floor * LOUD_ABOVE_FLOOR, floor
-
     def _f0(self, x: np.ndarray) -> np.ndarray:
         """RMVPE pitch (Hz, 0 = unvoiced) per 10 ms frame of x."""
         p = np.pad(x, (512, 512), mode="reflect")
@@ -294,20 +263,20 @@ class RVCEngine:
         """Stage 1: pitch (RMVPE), content (HuBERT). None = digital silence; only the dry
         input when skipped."""
         with self.lock:
-            loud, floor = self._loud(block)
             w = self.input_wav
             w[:-self.block] = w[self.block:]
+            block, self.hp_zi = sosfilt(self.hp_sos, block, zi=self.hp_zi)
             w[-self.block:] = block
             shift = self.block // 160
             self.cache_pitch[:-shift] = self.cache_pitch[shift:]
             self.cache_pitchf[:-shift] = self.cache_pitchf[shift:]
-            # The input the generator re-voices (block, crossfade, search), with 2 ms in
-            # front so the upsampling filter has settled where it is used.
+            # The input the generator re-voices (block, crossfade, search), with 100 ms in
+            # front so the upsampling filter and the pitch shifter have settled there.
             n = self.block + self.xfade + SEARCH
-            dry = w[-(n + 32):].copy()
+            dry = w[-(n + SHIFT_CONTEXT):].copy()
             # Digital silence (a muted microphone) in the block and the overlap it
             # crossfades into: no inference.
-            if not dry[32:].any():
+            if not dry[SHIFT_CONTEXT:].any():
                 self.cache_pitch[-shift:] = 1
                 self.cache_pitchf[-shift:] = 0
                 return None
@@ -316,16 +285,9 @@ class RVCEngine:
                 self.cache_pitchf[-shift:] = 0
                 return {"dry": dry}
             f0 = self._f0(w[-self.f0_len:])
-            if self.f0_median > 1:
-                f0 = medfilt(f0, self.f0_median).astype(np.float32)
-            new = f0[3:-1][-shift:]
-            voiced = new[(new > 0) & loud[: len(new)]]
-            if len(voiced):
-                self.user_f0.extend(voiced.tolist())
-                self._retune()
-            uv = f0 == 0
-            if (~uv).any():
-                f0[uv] = np.interp(np.flatnonzero(uv), np.flatnonzero(~uv), f0[~uv])
+            # Unvoiced frames stay unvoiced (pitch 0: a noise source only), as in offline RVC;
+            # RVC's realtime GUI interpolates pitch through them, which put a voiced buzz
+            # under consonants and breaths (Hebrew CER 8.4% -> 5.3% without it).
             f0 = f0 * 2 ** (self.key / 12)
             mel = 1127 * np.log(1 + f0 / 700)
             m = mel > 0
@@ -343,13 +305,12 @@ class RVCEngine:
                 "pitch": self.cache_pitch[None, -self.p_len:].copy(),
                 "pitchf": self.cache_pitchf[None, -self.p_len:].copy(),
                 "dry": dry,
-                "floor": floor,
             }
 
-    def _fill(self, y: np.ndarray, dry: np.ndarray, floor: float) -> np.ndarray:
-        """Mix the dry input into y wherever the voice model left a sound over the room's
-        floor out: per 10 ms (40 ms RMS window), none while y is within FILL_FROM_DB of the
-        input's level, rising to all of it at FILL_FULL_DB."""
+    def _fill(self, y: np.ndarray, dry: np.ndarray, src: np.ndarray) -> np.ndarray:
+        """Mix the input shifted to the key (src, 16 kHz) into y wherever the voice model left
+        a sound out: per 10 ms (40 ms RMS windows of y and of the input as dry, at OUT_SR),
+        none while y is within FILL_FROM_DB of the input's level, all of it at FILL_FULL_DB."""
         f = UP * 160
         n = len(y) // f
         idx = np.arange(n) * f
@@ -359,11 +320,24 @@ class RVCEngine:
         level = rms(dry)
         d = 20 * np.log10(rms(y) / level)
         g = np.clip((FILL_FROM_DB - d) / (FILL_FROM_DB - FILL_FULL_DB), 0.0, 1.0)
-        g *= np.clip((20 * np.log10(level / floor) - FILL_OVER_FLOOR_DB) / 6.0, 0.0, 1.0)
         if not g.any():
             return y
         gain = np.interp(np.arange(len(y)), idx + f // 2, g).astype(np.float32)
-        return y + gain * dry
+        return y + gain * self._shifted(src)
+
+    def _shifted(self, x: np.ndarray) -> np.ndarray:
+        """x (16 kHz, SHIFT_CONTEXT in front) shifted by the key with Rubber Band, formants
+        scaled with it, time-aligned, at OUT_SR without the context."""
+        st = rb.RubberBandStretcher(sample_rate=SR, channels=1,
+                                    options=rb.Option.ENGINE_FINER | rb.Option.FORMANT_PRESERVED)
+        ratio = 2.0 ** (self.key / 12.0)
+        st.pitch_scale = ratio
+        st.formant_scale = (1.0 + FORMANT_PER_SEMITONE * self.key) / ratio
+        st.set_expected_input_duration(len(x))
+        st.study(x[None], final=True)
+        st.process(x[None], final=True)
+        y = st.retrieve(st.available())[0]
+        return resample_poly(y, UP, 1)[UP * SHIFT_CONTEXT:].astype(np.float32)
 
     def _synth(self, job: dict | None) -> np.ndarray:
         """Stage 2: generator, 40 -> 48 kHz, dry fill, SOLA crossfade."""
@@ -377,7 +351,7 @@ class RVCEngine:
                 self.sola[:] = 0
                 return out
             self.silent = False
-            dry = resample_poly(job["dry"], UP, 1)[UP * 32:].astype(np.float32)
+            dry = resample_poly(job["dry"], UP, 1)[UP * SHIFT_CONTEXT:].astype(np.float32)
             if "feats" in job:
                 audio = self.gen.run({
                     "feats": job["feats"],
@@ -386,9 +360,9 @@ class RVCEngine:
                     "pitchf": job["pitchf"],
                     "sid": np.array([0], dtype=np.int64),
                 }).reshape(-1)
-                y = self._fill(resample_poly(audio, 6, 5).astype(np.float32), dry, job["floor"])  # 40 -> 48 kHz
+                y = self._fill(resample_poly(audio, 6, 5).astype(np.float32), dry, job["dry"])  # 40 -> 48 kHz
             else:
-                y = dry  # skipped: the machine fell behind
+                y = self._shifted(job["dry"])  # skipped: the machine fell behind
             # SOLA: find where the new audio best continues the previous block's tail.
             seg = y[: xf + self.osearch]
             nom = np.correlate(seg, self.sola, "valid")

@@ -27,7 +27,7 @@ print("engine imported", flush=True)
 t = np.arange(16000 * 5) / 16000
 x = (0.3 * np.sign(np.sin(2 * np.pi * 110 * t)) * (0.5 + 0.5 * np.sin(2 * np.pi * 3 * t))).astype(np.float32)
 engine = NaturalEngine()
-engine.set_target(250.0, 1.15)
+engine.set_key(14.0)
 t0 = time.perf_counter()
 y = np.concatenate([engine.process_chunk(x[i : i + BLOCK]) for i in range(0, len(x) - BLOCK, BLOCK)])
 rtf = (time.perf_counter() - t0) / 5

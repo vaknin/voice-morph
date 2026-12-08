@@ -23,7 +23,7 @@ impl WorkerHandle {
         let (events_tx, _) = broadcast::channel::<String>(256);
         let state = Arc::new(RwLock::new(json!({
             "type": "state", "on": false, "listen": false, "status": "loading", "voice": settings.voice,
-            "recording": false, "take_s": 0.0, "playing": false,
+            "recording": false, "take_s": 0.0, "playing": false, "rendering": false,
             "mic": "", "error": ""
         })));
         let shutting_down = Arc::new(AtomicBool::new(false));

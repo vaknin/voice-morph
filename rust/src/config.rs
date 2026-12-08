@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// What survives a restart: only the voice ({"girl", "pitch"}, as the engine
+/// What survives a restart: only the voice ({"semitones"}, as the engine
 /// reports them). Voice Morph always starts OFF.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

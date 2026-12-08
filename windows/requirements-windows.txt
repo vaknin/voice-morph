@@ -1,7 +1,6 @@
 # Bundled into the Windows installer's Python (see .github/workflows/windows.yml).
 numpy>=1.26
 scipy>=1.11
-pyworld-prebuilt==0.3.6.post1
 pylibrb==0.1.2
 sounddevice>=0.5
 pycaw==20260927

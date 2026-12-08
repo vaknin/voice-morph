@@ -18,14 +18,14 @@ Commands (stdin):
   {"cmd": "get_state"}
   {"cmd": "set_on", "on": true}
   {"cmd": "set_listen", "on": true}   # hear the new voice on the speakers/headphones
-  {"cmd": "set_voice", "voice": {"girl": 0, "pitch": 0.0}}
-  {"cmd": "record", "on": true}       # record a take of the new voice
-  {"cmd": "play_take", "on": true}
+  {"cmd": "set_voice", "voice": {"semitones": 9.0}}
+  {"cmd": "record", "on": true}       # record a take of your voice
+  {"cmd": "play_take", "on": true}    # play the take in the current voice
   {"cmd": "quit"}
 
 Events (stdout):
   {"type": "state", "on": bool, "listen": bool, "status": "loading|off|starting|on|error",
-   "voice": {"girl": 0|1, "pitch": float}, "recording": bool, "take_s": float,
+   "voice": {"semitones": float}, "recording": bool, "take_s": float, "rendering": bool,
    "playing": bool, "mic": str, "virtual_mic": str, "all_apps": bool, "engine": str,
    "error": str}
   {"type": "level", "in_db": float, "out_db": float, "load": float, "underruns": int,
@@ -62,17 +62,15 @@ import numpy as np  # noqa: E402
 import vm_audio  # noqa: E402
 
 VIRTUAL_MIC_NAME = "CABLE Output" if sys.platform == "win32" else "Voice Morph Microphone"
-# The speaker's measured median pitch, so the first words after a restart are already
-# shifted right (measuring takes a few seconds of speech).
-SPEAKER_FILE = (
+CONFIG_DIR = (
     Path(os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    / "voicemorph" / "speaker.json"
+    / "voicemorph"
 )
 TAKE_MAX_S = 60
 # Optional hooks: executables run when the microphone starts and stops being used (ON, Hear
 # myself or Record), e.g. to pause heavy background jobs, since the voice model needs the CPU.
 # "session-stop" also runs at start-up, in case the last run was killed while in use.
-HOOK_DIR = SPEAKER_FILE.parent / "hooks"
+HOOK_DIR = CONFIG_DIR / "hooks"
 
 
 _EMIT_LOCK = threading.Lock()
@@ -105,36 +103,21 @@ def run_hook(name: str) -> None:
         log(f"hook {name}: {exc}")
 
 
-# The voice: Boy or Girl picks the voice model (RVC) and its target pitch, the median pitch
-# of a 14-year-old in Samromur Children (CC BY 4.0); Pitch moves it by semitones. Your own
-# pitch is measured live, so the shift is the same whoever speaks. The formant scale is
-# only used by the DSP engine.
-TARGETS = {"boy": (132.0, 1.10), "girl": (246.0, 1.18)}  # (median pitch Hz, formant scale)
-DEFAULT_VOICE = {"girl": 0, "pitch": 0.0}
-PITCH_RANGE = 12.0  # semitones either way
+# The voice is one number: how many semitones your pitch is raised. It never moves by
+# itself. The range is where the RVC voice model stays natural for an adult man's voice
+# (measured 8 Dec: best at +12, worse below +9 and above +15).
+DEFAULT_VOICE = {"semitones": 12.0}
+SEMITONES_RANGE = (9.0, 15.0)
 
 
-def clamp_voice(raw: Any) -> dict[str, Any]:
+def clamp_voice(raw: Any) -> dict[str, float]:
     raw = raw if isinstance(raw, dict) else {}
+    lo, hi = SEMITONES_RANGE
     try:
-        girl = 1 if float(raw.get("girl", 0)) >= 0.5 else 0
+        st = float(raw.get("semitones", DEFAULT_VOICE["semitones"]))
     except (TypeError, ValueError):
-        girl = 0
-    try:
-        pitch = min(PITCH_RANGE, max(-PITCH_RANGE, float(raw.get("pitch", 0.0))))
-    except (TypeError, ValueError):
-        pitch = 0.0
-    return {"girl": girl, "pitch": pitch}
-
-
-def voice_target(voice: dict[str, Any]) -> tuple[float, float]:
-    """(target median pitch in Hz, formant scale)."""
-    f0, formant = TARGETS["girl" if voice["girl"] else "boy"]
-    return f0 * 2.0 ** (voice["pitch"] / 12.0), formant
-
-
-def rvc_voice(voice: dict[str, Any]) -> str:
-    return "amitaro" if voice["girl"] else "kurage"
+        st = DEFAULT_VOICE["semitones"]
+    return {"semitones": min(hi, max(lo, round(st * 2) / 2))}
 
 
 def _db(x: np.ndarray) -> float:
@@ -164,10 +147,16 @@ class VoiceMorphDaemon:
         self.session_stop = threading.Event()
         self.stop_event = threading.Event()
 
-        # A take: the new voice recorded, to play back to yourself.
+        # A take: your own voice recorded (16 kHz), converted with the current voice each
+        # time it is played, so one take can be heard at any pitch.
         self.recording = False
         self.take: list[np.ndarray] = []
+        self.take_id = 0
         self.player = None
+        self.render_want: tuple[int, float] | None = None  # (take, semitones) to convert
+        self.rendering = False
+        self.render_hooked = False  # the session-start hook ran for a conversion
+        self.render_wake = threading.Event()
 
         vm_audio.raise_priority()
         # A previous run may have been killed while ON: start from a clean OFF.
@@ -184,7 +173,8 @@ class VoiceMorphDaemon:
             "status": self.status,
             "voice": self.voice,
             "recording": self.recording,
-            "take_s": round(sum(len(b) for b in self.take) / vm_audio.OUT_SR, 1),
+            "take_s": round(sum(len(b) for b in self.take) / vm_audio.SR, 1),
+            "rendering": self.rendering or self.render_want is not None,
             "playing": self.player is not None and self.player.active(),
             "mic": self.mic_desc,
             "virtual_mic": VIRTUAL_MIC_NAME,
@@ -202,19 +192,15 @@ class VoiceMorphDaemon:
                 import rvc_engine
 
                 if (rvc_engine.model_dir() / "hubert.onnx").exists():
-                    engine = rvc_engine.RVCEngine(voice=rvc_voice(self.voice))
+                    engine = rvc_engine.RVCEngine()
             except Exception as exc:
                 log(f"RVC engine unavailable, using DSP: {exc}")
             if engine is None:
                 from natural_vc import NaturalEngine
 
                 engine = NaturalEngine()
-            self.engine_name = "rvc" if hasattr(engine, "set_model") else "dsp"
+            self.engine_name = "dsp" if type(engine).__name__ == "NaturalEngine" else "rvc"
             log(f"engine: {self.engine_name}")
-            try:
-                engine.seed_speaker_f0(float(json.loads(SPEAKER_FILE.read_text())["f0"]))
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
         except Exception as exc:
             self.status, self.error = "error", f"Could not load the voice engine: {exc}"
             self.emit_state()
@@ -228,15 +214,20 @@ class VoiceMorphDaemon:
 
     # -- commands --------------------------------------------------------------
 
+    def _push_voice(self, voice: dict[str, float]) -> None:
+        with self.engine_lock:
+            self.engine.set_key(voice["semitones"])
+
     def set_voice(self, raw: Any) -> None:
         self.voice = clamp_voice(raw)
-        if self.engine is not None:
-            if self.engine_name == "rvc":
-                # Loads a model file on a switch: outside engine_lock, so audio keeps flowing.
-                self.engine.set_model(rvc_voice(self.voice))
-            with self.engine_lock:
-                self.engine.set_target(*voice_target(self.voice))
-        self.emit_state()
+        # While a take is being converted the engine is busy; the render loop applies the
+        # voice itself, so a slider being dragged never waits for it.
+        if self.engine is not None and not self.rendering:
+            self._push_voice(self.voice)
+        if self.player is not None or self.render_want is not None:
+            self.play_take(True)  # hear the take again in the new voice
+        else:
+            self.emit_state()
 
     def set_on(self, on: bool) -> None:
         self.want_on = on
@@ -250,23 +241,83 @@ class VoiceMorphDaemon:
         if on:
             self.play_take(False)
             self.take = []
+            self.take_id += 1
         self.recording = on
         self._apply()
 
     def play_take(self, on: bool) -> None:
+        """Convert the recorded take (your own voice) with the current voice, then play it.
+        Converting needs the engine to itself: not while ON or Hear myself."""
         if self.player is not None:
             self.player.stop()
             self.player = None
-        if on and self.take:
-            if self.recording:
-                self.recording = False
-                self._apply()
-            self.player = vm_audio.play(np.concatenate(self.take), on_done=self._take_done)
+        if not on or not self.take:
+            self.render_want = None
+            self.emit_state()
+            return
+        if self.recording:
+            self.recording = False
+            self._apply()
+        if self.session is not None:
+            self.render_want = None
+            emit({"type": "error", "message": "Turn off ON and Hear myself to play the take."})
+            self.emit_state()
+            return
+        self.render_want = (self.take_id, self.voice["semitones"])
+        self.render_wake.set()
         self.emit_state()
+
+    def _render_loop(self) -> None:
+        """Converts takes one at a time; a newer request (another pitch) replaces a pending one."""
+        while True:
+            self.render_wake.wait()
+            self.render_wake.clear()
+            with self.cmd_lock:
+                want = self.render_want
+                if want is None or not self.take or self.session is not None:
+                    self._render_unhook()
+                    continue
+                x, voice = np.concatenate(self.take), dict(self.voice)
+                self.rendering = True
+                if not self.render_hooked:  # converting needs the CPU as much as live use
+                    run_hook("session-start")
+                    self.render_hooked = True
+            try:
+                self._push_voice(voice)
+                with self.engine_lock:
+                    y = self.engine.render(x)
+                if self.engine.OUT_SR != vm_audio.OUT_SR:
+                    y = vm_audio.Upsampler().process(y)
+                y = np.clip(y, -1.0, 1.0).astype(np.float32)
+            except Exception as exc:
+                log(f"render failed: {exc}")
+                y = None
+            with self.cmd_lock:
+                self.rendering = False
+                if self.render_want in (None, want):  # else another conversion follows at once
+                    self._render_unhook()
+                if self.voice != voice:
+                    self._push_voice(self.voice)
+                if y is None:
+                    self.render_want = None
+                    emit({"type": "error", "message": "Could not convert the take."})
+                elif self.render_want == want:
+                    self.render_want = None
+                    self.player = vm_audio.play(y, on_done=self._take_done)
+                # else: the pitch moved or the take changed meanwhile; render_wake is set
+                self.emit_state()
+
+    def _render_unhook(self) -> None:
+        if self.render_hooked:
+            self.render_hooked = False
+            if self.session is None:  # else a live session began meanwhile and owns the hook
+                run_hook("session-stop")
 
     def _take_done(self) -> None:
         """A take finished playing, or recording filled up: update capture and the UI."""
         with self.cmd_lock:
+            if self.player is not None and not self.player.active():
+                self.player = None
             self._apply()
 
     def _apply(self) -> None:
@@ -300,6 +351,7 @@ class VoiceMorphDaemon:
         if virtual_mic:
             self.status, self.error = "starting", ""
             self.emit_state()
+        self.render_want = None  # the live voice needs the engine
         with self.engine_lock:
             self.engine.reset()
         run_hook("session-start")
@@ -330,13 +382,6 @@ class VoiceMorphDaemon:
             self.process_thread.join(timeout=2.0)
             self.process_thread = None
         run_hook("session-stop")
-        f0 = self.engine.speaker_f0()
-        if f0 is not None:
-            try:
-                SPEAKER_FILE.parent.mkdir(parents=True, exist_ok=True)
-                SPEAKER_FILE.write_text(json.dumps({"f0": round(f0, 1)}))
-            except OSError as exc:
-                log(f"save speaker pitch: {exc}")
 
     # -- audio ---------------------------------------------------------------------
 
@@ -377,7 +422,7 @@ class VoiceMorphDaemon:
             if monitor is not None:
                 monitor.output.push(out)
             if self.recording:
-                self.take.append(out)
+                self.take.append(samples)
                 if len(self.take) * vm_audio.BLOCK >= TAKE_MAX_S * vm_audio.SR:
                     self.recording = False  # full: stop and let the UI know
                     threading.Thread(target=self._take_done, daemon=True).start()
@@ -430,6 +475,7 @@ class VoiceMorphDaemon:
         self.emit_state()
         threading.Thread(target=self._load_engine, daemon=True).start()
         threading.Thread(target=self._stdin_loop, daemon=True).start()
+        threading.Thread(target=self._render_loop, daemon=True).start()
         try:
             while not self.stop_event.wait(0.2):
                 pass
